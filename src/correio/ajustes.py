@@ -1,0 +1,514 @@
+"""Diálogos do Correio: Adicionar Conta (provedores do Mail: iCloud, Google, Outlook.com, Yahoo!, Outra Conta de
+Mail…), Ajustes (Geral, Contas, Privacidade, Visualização, Escrever, Assinaturas) e Nova Caixa Inteligente.
+A senha digitada vai direto para o chaveiro, depois que o servidor a aceita; nunca para arquivo."""
+import threading
+import uuid
+
+from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
+                             QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
+                             QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QStackedWidget, QTabWidget,
+                             QVBoxLayout, QWidget)
+
+import chaveiro
+import motor
+from visual import cores, css, fonte
+
+SEGURANCAS = [('ssl', 'TLS/SSL'), ('starttls', 'STARTTLS'), ('nenhuma', 'Nenhuma (só 127.0.0.1)')]
+
+
+class _Sinal(QObject):
+    pronto = pyqtSignal(object, object)
+
+
+def em_fundo(func, ao_fim):
+    """Roda func() numa linha de execução; ao_fim(res, erro) volta na linha da janela."""
+    s = _Sinal()
+    s.pronto.connect(lambda r, e: ao_fim(r, e))
+
+    def rodar():
+        try:
+            r, e = func(), None
+        except motor.ErroCorreio as ex:
+            r, e = None, str(ex)
+        except Exception as ex:
+            r, e = None, f'Erro ({type(ex).__name__}).'
+        s.pronto.emit(r, e)
+    threading.Thread(target=rodar, daemon=True).start()
+    return s
+
+
+class AdicionarConta(QDialog):
+    """Escolha um provedor de conta de Mail… → nome, e-mail e senha (e os servidores, em Outra Conta)."""
+
+    def __init__(self, pai=None, testar=True):
+        super().__init__(pai)
+        self.setWindowTitle('Adicionar Conta')
+        self.setMinimumWidth(460)
+        self.conta = None
+        self.testar = testar
+        self._sinal = None
+        v = QVBoxLayout(self)
+        v.setContentsMargins(24, 20, 24, 16)
+        self.pilha = QStackedWidget()
+        v.addWidget(self.pilha)
+        # passo 1: provedor
+        p1 = QWidget()
+        v1 = QVBoxLayout(p1)
+        t = QLabel('Escolha um provedor de conta de Mail…')
+        t.setFont(fonte(15, 63))
+        v1.addWidget(t)
+        self.grupo = QButtonGroup(self)
+        for i, (k, d) in enumerate(motor.PROVEDORES.items()):
+            r = QRadioButton(d['nome'])
+            r.setFont(fonte(17 if k != 'outra' else 14, 63 if k != 'outra' else 50))
+            r.setProperty('chave', k)
+            r.setMinimumHeight(40)
+            self.grupo.addButton(r, i)
+            v1.addWidget(r)
+            if i == 0:
+                r.setChecked(True)
+        v1.addStretch(1)
+        self.pilha.addWidget(p1)
+        # passo 2: dados
+        p2 = QWidget()
+        v2 = QVBoxLayout(p2)
+        self.titulo2 = QLabel('')
+        self.titulo2.setFont(fonte(15, 63))
+        v2.addWidget(self.titulo2)
+        f = QFormLayout()
+        f.setLabelAlignment(Qt.AlignRight)
+        self.nome = QLineEdit()
+        self.nome.setPlaceholderText('Seu Nome')
+        self.email = QLineEdit()
+        self.email.setPlaceholderText('nome@exemplo.com')
+        self.senha = QLineEdit()
+        self.senha.setEchoMode(QLineEdit.Password)
+        self.senha.setPlaceholderText('Obrigatório')
+        f.addRow('Nome:', self.nome)
+        f.addRow('Endereço de E-mail:', self.email)
+        f.addRow('Senha:', self.senha)
+        v2.addLayout(f)
+        self.ajuda = QLabel('')
+        self.ajuda.setWordWrap(True)
+        self.ajuda.setObjectName('ajuda')
+        v2.addWidget(self.ajuda)
+        self.servidores = QWidget()
+        fs = QFormLayout(self.servidores)
+        fs.setLabelAlignment(Qt.AlignRight)
+        self.usuario = QLineEdit()
+        self.usuario.setPlaceholderText('Automático')
+        self.imap_host, self.smtp_host = QLineEdit(), QLineEdit()
+        self.imap_host.setPlaceholderText('imap.exemplo.com')
+        self.smtp_host.setPlaceholderText('smtp.exemplo.com')
+        self.imap_porta, self.smtp_porta = QSpinBox(), QSpinBox()
+        for s, n in ((self.imap_porta, 993), (self.smtp_porta, 587)):
+            s.setRange(1, 65535)
+            s.setValue(n)
+        self.imap_seg, self.smtp_seg = QComboBox(), QComboBox()
+        for c in (self.imap_seg, self.smtp_seg):
+            for k, n in SEGURANCAS:
+                c.addItem(n, k)
+        self.smtp_seg.setCurrentIndex(1)
+
+        def linha(*ws):
+            w = QWidget()
+            h = QHBoxLayout(w)
+            h.setContentsMargins(0, 0, 0, 0)
+            for x in ws:
+                h.addWidget(x)
+            return w
+        fs.addRow('Nome de Usuário:', self.usuario)
+        fs.addRow('Servidor de Entrada:', linha(self.imap_host, self.imap_porta, self.imap_seg))
+        fs.addRow('Servidor de Saída:', linha(self.smtp_host, self.smtp_porta, self.smtp_seg))
+        self.oauth = QCheckBox('Autenticar com OAuth2 (XOAUTH2, token no chaveiro)')
+        fs.addRow('', self.oauth)
+        v2.addWidget(self.servidores)
+        self.estado = QLabel('')
+        self.estado.setObjectName('ajuda')
+        v2.addWidget(self.estado)
+        v2.addStretch(1)
+        self.pilha.addWidget(p2)
+        self.botoes = QDialogButtonBox()
+        self.b_cancelar = self.botoes.addButton('Cancelar', QDialogButtonBox.RejectRole)
+        self.b_voltar = self.botoes.addButton('Voltar', QDialogButtonBox.ResetRole)
+        self.b_seguir = self.botoes.addButton('Continuar', QDialogButtonBox.AcceptRole)
+        self.b_seguir.setDefault(True)
+        self.b_voltar.hide()
+        self.b_cancelar.clicked.connect(self.reject)
+        self.b_voltar.clicked.connect(lambda: self._passo(0))
+        self.b_seguir.clicked.connect(self._seguir)
+        v.addWidget(self.botoes)
+        self.setStyleSheet(f'QLabel#ajuda {{ color: {css(cores()["sub"])}; font-size: 12px; }}')
+
+    def provedor(self):
+        return self.grupo.checkedButton().property('chave')
+
+    def _passo(self, n):
+        self.pilha.setCurrentIndex(n)
+        self.b_voltar.setVisible(n == 1)
+        self.b_seguir.setText('Iniciar Sessão' if n == 1 else 'Continuar')
+        if n == 1:
+            p = motor.PROVEDORES[self.provedor()]
+            self.titulo2.setText('Adicionar uma Conta de Mail' if self.provedor() == 'outra'
+                                 else f'Iniciar sessão na conta {p["nome"]}')
+            self.ajuda.setText(p['ajuda'])
+            self.ajuda.setVisible(bool(p['ajuda']))
+            self.servidores.setVisible(self.provedor() == 'outra')
+            self.nome.setFocus()
+            self.adjustSize()
+
+    def montar_conta(self):
+        k = self.provedor()
+        p = motor.PROVEDORES[k]
+        email_ = self.email.text().strip()
+        if k == 'outra':
+            dom = email_.split('@')[-1]
+            imap = (self.imap_host.text().strip() or f'imap.{dom}', self.imap_porta.value(), self.imap_seg.currentData())
+            smtp = (self.smtp_host.text().strip() or f'smtp.{dom}', self.smtp_porta.value(), self.smtp_seg.currentData())
+        else:
+            imap, smtp = p['imap'], p['smtp']
+        return dict(id=uuid.uuid4().hex[:10], provedor=k, descricao=p['nome'] if k != 'outra' else
+                    email_.split('@')[-1].split('.')[0].capitalize(), nome=self.nome.text().strip(), email=email_,
+                    usuario=self.usuario.text().strip() or email_, imap=list(imap), smtp=list(smtp),
+                    auth='oauth2' if (k == 'outra' and self.oauth.isChecked()) else 'senha',
+                    salvar_enviadas=p['salvar_enviadas'], assinatura='')
+
+    def _seguir(self):
+        if self.pilha.currentIndex() == 0:
+            self._passo(1)
+            return
+        if '@' not in self.email.text() or (not self.senha.text() and not self.oauth.isChecked()):
+            self.estado.setText('Digite o endereço de e-mail e a senha.')
+            return
+        conta = self.montar_conta()
+        senha = self.senha.text()
+        self.estado.setText('Verificando as informações da conta…')
+        for w in (self.b_seguir, self.b_voltar):
+            w.setEnabled(False)
+
+        def fim(res, erro):
+            for w in (self.b_seguir, self.b_voltar):
+                w.setEnabled(True)
+            if erro:
+                self.estado.setText(erro)
+                return
+            try:
+                if conta['auth'] == 'senha':
+                    chaveiro.gravar(conta['id'], 'imap', senha, f"Correio: {conta['email']} (IMAP e SMTP)")
+            except chaveiro.SemChaveiro as e:
+                self.estado.setText(f'{e} A senha não foi guardada.')
+                return
+            self.senha.clear()
+            self.conta = conta
+            self.accept()
+        if self.testar:
+            self._sinal = em_fundo(lambda: motor.testar_conta(conta, senha) if conta['auth'] == 'senha' else True,
+                                   fim)
+        else:
+            fim(True, None)
+
+
+class NovaInteligente(QDialog):
+    """Caixa de Correio ▸ Nova Caixa Inteligente…: nome e condições (todas / qualquer uma)."""
+    CAMPOS = [('de', 'De'), ('para', 'Para'), ('assunto', 'Assunto'), ('previa', 'Conteúdo'),
+              ('nao_lida', 'Mensagem não lida'), ('sinalizada', 'Mensagem sinalizada'),
+              ('anexo', 'Contém anexos'), ('dias', 'Recebida nos últimos (dias)'), ('categoria', 'Categoria')]
+    OPS = [('contem', 'contém'), ('nao_contem', 'não contém')]
+
+    def __init__(self, pai=None, caixa=None):
+        super().__init__(pai)
+        self.setWindowTitle('Caixa Inteligente')
+        self.setMinimumWidth(560)
+        v = QVBoxLayout(self)
+        f = QFormLayout()
+        self.nome = QLineEdit((caixa or {}).get('nome', 'Caixa Inteligente'))
+        f.addRow('Nome da Caixa Inteligente:', self.nome)
+        v.addLayout(f)
+        h = QHBoxLayout()
+        h.addWidget(QLabel('Contém mensagens que correspondem a'))
+        self.todas = QComboBox()
+        self.todas.addItems(['todas', 'qualquer uma'])
+        self.todas.setCurrentIndex(0 if (caixa or {}).get('todas', True) else 1)
+        h.addWidget(self.todas)
+        h.addWidget(QLabel('das seguintes condições:'))
+        h.addStretch(1)
+        v.addLayout(h)
+        self.linhas = QVBoxLayout()
+        v.addLayout(self.linhas)
+        for r in (caixa or {}).get('regras') or [dict(campo='de', op='contem', valor='')]:
+            self.add(r)
+        b = QDialogButtonBox()
+        b.addButton('Cancelar', QDialogButtonBox.RejectRole)
+        b.addButton('OK', QDialogButtonBox.AcceptRole)
+        b.accepted.connect(self.accept)
+        b.rejected.connect(self.reject)
+        v.addWidget(b)
+
+    def add(self, r=None):
+        r = r or dict(campo='de', op='contem', valor='')
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        campo, op, valor = QComboBox(), QComboBox(), QLineEdit(str(r.get('valor', '')))
+        for k, n in self.CAMPOS:
+            campo.addItem(n, k)
+        for k, n in self.OPS:
+            op.addItem(n, k)
+        campo.setCurrentIndex(max(0, campo.findData(r.get('campo'))))
+        op.setCurrentIndex(max(0, op.findData(r.get('op'))))
+
+        def ajustar(*_):
+            k = campo.currentData()
+            op.setVisible(k in ('de', 'para', 'assunto', 'previa'))
+            valor.setVisible(k in ('de', 'para', 'assunto', 'previa', 'dias', 'categoria'))
+            valor.setPlaceholderText({'dias': '7', 'categoria': 'principal, transacoes, atualizacoes ou promocoes'}
+                                     .get(k, ''))
+        campo.currentIndexChanged.connect(ajustar)
+        ajustar()
+        mais, menos = QPushButton('+'), QPushButton('−')
+        for b in (mais, menos):
+            b.setFixedWidth(28)
+        mais.clicked.connect(lambda: self.add())
+        menos.clicked.connect(lambda: (self.linhas.count() > 1) and (self.linhas.removeWidget(w), w.deleteLater()))
+        for x in (campo, op, valor, mais, menos):
+            h.addWidget(x)
+        w.campos = (campo, op, valor)
+        self.linhas.addWidget(w)
+
+    def caixa(self):
+        regras = []
+        for i in range(self.linhas.count()):
+            w = self.linhas.itemAt(i).widget()
+            if w is None or not hasattr(w, 'campos'):
+                continue
+            c, o, v = w.campos
+            regras.append(dict(campo=c.currentData(), op=o.currentData(), valor=v.text().strip()))
+        return dict(id=uuid.uuid4().hex[:8], nome=self.nome.text().strip() or 'Caixa Inteligente', regras=regras,
+                    todas=self.todas.currentIndex() == 0)
+
+
+class Ajustes(QDialog):
+    """Ajustes do Correio. ctl: o controle (cfg, contas, gravar_cfg, remover_conta)."""
+    INTERVALOS = [(0, 'Automaticamente'), (60, 'A cada minuto'), (300, 'A cada 5 minutos'),
+                  (900, 'A cada 15 minutos'), (1800, 'A cada 30 minutos'), (3600, 'A cada hora'),
+                  (-1, 'Manualmente')]
+
+    def __init__(self, ctl, pai=None):
+        super().__init__(pai)
+        self.ctl = ctl
+        self.setWindowTitle('Ajustes')
+        self.resize(640, 460)
+        v = QVBoxLayout(self)
+        self.abas = QTabWidget()
+        self.abas.setDocumentMode(True)
+        v.addWidget(self.abas)
+        cfg = ctl.cfg
+        # Geral
+        g = QWidget()
+        fg = QFormLayout(g)
+        fg.setLabelAlignment(Qt.AlignRight)
+        self.intervalo = QComboBox()
+        for s, n in self.INTERVALOS:
+            self.intervalo.addItem(n, s)
+        self.intervalo.setCurrentIndex(max(0, self.intervalo.findData(cfg.get('intervalo', 0))))
+        fg.addRow('Verificar novas mensagens:', self.intervalo)
+        self.notificar = QComboBox()
+        for k, n in (('inbox', 'Caixa de Entrada'), ('vips', 'VIPs'), ('todas', 'Todas as Caixas de Correio'),
+                     ('nenhuma', 'Nenhuma')):
+            self.notificar.addItem(n, k)
+        self.notificar.setCurrentIndex(max(0, self.notificar.findData(cfg.get('notificar', 'inbox'))))
+        fg.addRow('Notificações de novas mensagens:', self.notificar)
+        self.padrao = QPushButton('Usar como leitor de e-mail padrão')
+        self.padrao.clicked.connect(ctl.tornar_padrao)
+        fg.addRow('Leitor de e-mail padrão:', self.padrao)
+        self.abas.addTab(g, 'Geral')
+        # Contas
+        c = QWidget()
+        hc = QHBoxLayout(c)
+        self.lista = QListWidget()
+        self.lista.setFixedWidth(190)
+        hc.addWidget(self.lista)
+        dir_ = QWidget()
+        self.fc = QFormLayout(dir_)
+        self.fc.setLabelAlignment(Qt.AlignRight)
+        self.c_desc, self.c_nome, self.c_email = QLineEdit(), QLineEdit(), QLineEdit()
+        self.c_email.setReadOnly(True)
+        self.c_imap, self.c_smtp = QLabel(''), QLabel('')
+        self.c_senha = QLineEdit()
+        self.c_senha.setEchoMode(QLineEdit.Password)
+        self.c_senha.setPlaceholderText('Digite para trocar (fica no chaveiro)')
+        self.c_enviadas = QCheckBox('Guardar cópia das enviadas no servidor')
+        self.fc.addRow('Descrição:', self.c_desc)
+        self.fc.addRow('Nome Completo:', self.c_nome)
+        self.fc.addRow('Endereço de E-mail:', self.c_email)
+        self.fc.addRow('Servidor de Entrada:', self.c_imap)
+        self.fc.addRow('Servidor de Saída:', self.c_smtp)
+        self.fc.addRow('Senha:', self.c_senha)
+        self.fc.addRow('', self.c_enviadas)
+        bl = QHBoxLayout()
+        self.b_add = QPushButton('Adicionar Conta…')
+        self.b_rem = QPushButton('Remover Conta')
+        self.b_add.clicked.connect(self._adicionar)
+        self.b_rem.clicked.connect(self._remover)
+        bl.addWidget(self.b_add)
+        bl.addWidget(self.b_rem)
+        self.fc.addRow('', QWidget())
+        self.fc.addRow(bl)
+        hc.addWidget(dir_, 1)
+        self.abas.addTab(c, 'Contas')
+        self.lista.currentRowChanged.connect(self._mostrar_conta)
+        self._ant = None
+        # Privacidade
+        pr = QWidget()
+        vp = QVBoxLayout(pr)
+        self.proteger = QCheckBox('Proteger Atividade do Mail')
+        self.proteger.setChecked(cfg.get('proteger', True))
+        vp.addWidget(self.proteger)
+        t = QLabel('Oculta o seu endereço IP e não carrega conteúdo remoto (imagens, fontes e folhas de estilo de '
+                   'fora da mensagem), para que o remetente não saiba quando você abriu o e-mail. Você pode carregar '
+                   'o conteúdo de uma mensagem com o botão “Carregar Conteúdo Remoto”.')
+        t.setWordWrap(True)
+        t.setStyleSheet(f'color: {css(cores()["sub"])};')
+        vp.addWidget(t)
+        vp.addStretch(1)
+        self.abas.addTab(pr, 'Privacidade')
+        # Visualização
+        vi = QWidget()
+        fv = QFormLayout(vi)
+        fv.setLabelAlignment(Qt.AlignRight)
+        self.previa = QComboBox()
+        for n in range(0, 6):
+            self.previa.addItem('Nenhuma' if n == 0 else f'{n} {"linha" if n == 1 else "linhas"}', n)
+        self.previa.setCurrentIndex(cfg.get('linhas_previa', 2))
+        fv.addRow('Pré-visualização da lista:', self.previa)
+        self.conversas = QCheckBox('Organizar por Conversa')
+        self.conversas.setChecked(cfg.get('conversas', True))
+        fv.addRow('', self.conversas)
+        self.categorias = QCheckBox('Mostrar Categorias na Caixa de Entrada')
+        self.categorias.setChecked(cfg.get('categorias', False))
+        fv.addRow('', self.categorias)
+        self.lidas = QCheckBox('Marcar como lidas as mensagens ao abrir')
+        self.lidas.setChecked(cfg.get('marcar_lidas', True))
+        fv.addRow('', self.lidas)
+        self.abas.addTab(vi, 'Visualização')
+        # Escrever
+        es = QWidget()
+        fe = QFormLayout(es)
+        fe.setLabelAlignment(Qt.AlignRight)
+        self.formato = QComboBox()
+        self.formato.addItem('Texto Formatado', 'formatado')
+        self.formato.addItem('Texto Simples', 'simples')
+        self.formato.setCurrentIndex(max(0, self.formato.findData(cfg.get('formato', 'formatado'))))
+        fe.addRow('Formato da mensagem:', self.formato)
+        self.abas.addTab(es, 'Escrever')
+        # Assinaturas
+        a = QWidget()
+        ha = QHBoxLayout(a)
+        self.lista_ass = QListWidget()
+        self.lista_ass.setFixedWidth(190)
+        self.texto_ass = QPlainTextEdit()
+        self.texto_ass.setPlaceholderText('Assinatura desta conta (vai no fim das mensagens novas)')
+        ha.addWidget(self.lista_ass)
+        ha.addWidget(self.texto_ass, 1)
+        self.abas.addTab(a, 'Assinaturas')
+        self.lista_ass.currentRowChanged.connect(self._mostrar_ass)
+        self._ass_ant = None
+        self._encher()
+        b = QDialogButtonBox()
+        b.addButton('Fechar', QDialogButtonBox.AcceptRole)
+        b.accepted.connect(self.accept)
+        v.addWidget(b)
+        self.accepted.connect(self.aplicar)
+
+    def _encher(self):
+        self.lista.clear()
+        self.lista_ass.clear()
+        for c in self.ctl.contas():
+            for l in (self.lista, self.lista_ass):
+                it = QListWidgetItem(f"{c.get('descricao') or c['email']}\n{c['email']}")
+                it.setData(Qt.UserRole, c['id'])
+                l.addItem(it)
+        if self.lista.count():
+            self.lista.setCurrentRow(0)
+            self.lista_ass.setCurrentRow(0)
+        self.b_rem.setEnabled(self.lista.count() > 0)
+
+    def _conta(self, cid):
+        return next((c for c in self.ctl.contas() if c['id'] == cid), None)
+
+    def _guardar_conta(self):
+        if self._ant is None:
+            return
+        c = self._conta(self._ant)
+        if not c:
+            return
+        c['descricao'] = self.c_desc.text().strip() or c.get('descricao')
+        c['nome'] = self.c_nome.text().strip()
+        c['salvar_enviadas'] = self.c_enviadas.isChecked()
+        if self.c_senha.text():
+            try:
+                chaveiro.gravar(c['id'], 'imap', self.c_senha.text(), f"Correio: {c['email']} (IMAP e SMTP)")
+            except chaveiro.SemChaveiro as e:
+                QMessageBox.warning(self, 'Senha', str(e))
+            self.c_senha.clear()
+
+    def _mostrar_conta(self, i):
+        self._guardar_conta()
+        it = self.lista.item(i)
+        c = self._conta(it.data(Qt.UserRole)) if it else None
+        self._ant = c['id'] if c else None
+        if not c:
+            return
+        self.c_desc.setText(c.get('descricao', ''))
+        self.c_nome.setText(c.get('nome', ''))
+        self.c_email.setText(c['email'])
+        seg = dict(SEGURANCAS)
+        self.c_imap.setText(f"{c['imap'][0]}:{c['imap'][1]} ({seg.get(c['imap'][2], c['imap'][2])})")
+        self.c_smtp.setText(f"{c['smtp'][0]}:{c['smtp'][1]} ({seg.get(c['smtp'][2], c['smtp'][2])})")
+        self.c_enviadas.setChecked(c.get('salvar_enviadas', True))
+
+    def _mostrar_ass(self, i):
+        if self._ass_ant:
+            c = self._conta(self._ass_ant)
+            if c:
+                c['assinatura'] = self.texto_ass.toPlainText().strip()
+        it = self.lista_ass.item(i)
+        c = self._conta(it.data(Qt.UserRole)) if it else None
+        self._ass_ant = c['id'] if c else None
+        self.texto_ass.setPlainText((c or {}).get('assinatura', ''))
+
+    def _adicionar(self):
+        self._guardar_conta()
+        self.ctl.adicionar_conta(self)
+        self._ant = None
+        self._encher()
+
+    def _remover(self):
+        it = self.lista.currentItem()
+        if not it:
+            return
+        c = self._conta(it.data(Qt.UserRole))
+        r = QMessageBox.question(self, 'Remover Conta', f'Tem certeza de que deseja remover a conta “{c["email"]}”?'
+                                 '\n\nAs mensagens continuam no servidor; a cópia local e a senha no chaveiro são '
+                                 'apagadas.', QMessageBox.Cancel | QMessageBox.Ok, QMessageBox.Cancel)
+        if r == QMessageBox.Ok:
+            self._ant = None
+            self._ass_ant = None
+            self.ctl.remover_conta(c['id'])
+            self._encher()
+
+    def aplicar(self):
+        self._guardar_conta()
+        self._mostrar_ass(self.lista_ass.currentRow())
+        cfg = self.ctl.cfg
+        cfg['intervalo'] = self.intervalo.currentData()
+        cfg['notificar'] = self.notificar.currentData()
+        cfg['proteger'] = self.proteger.isChecked()
+        cfg['linhas_previa'] = self.previa.currentData()
+        cfg['conversas'] = self.conversas.isChecked()
+        cfg['categorias'] = self.categorias.isChecked()
+        cfg['marcar_lidas'] = self.lidas.isChecked()
+        cfg['formato'] = self.formato.currentData()
+        self.ctl.gravar_cfg()
+        self.ctl.ajustes_mudaram()

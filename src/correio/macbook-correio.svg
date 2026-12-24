@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <!-- Correio: envelope branco sobre o quadrado azul em degradê (desenho próprio do Pomar OS) -->
+  <defs>
+    <linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#5ab8ff"/><stop offset="1" stop-color="#0a6cf0"/></linearGradient>
+    <linearGradient id="e" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#e6eefb"/></linearGradient>
+    <filter id="s" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="2" stdDeviation="2.5" flood-opacity="0.25"/></filter>
+  </defs>
+  <rect x="10" y="10" width="108" height="108" rx="26" fill="url(#a)" filter="url(#s)"/>
+  <rect x="26" y="38" width="76" height="52" rx="7" fill="url(#e)"/>
+  <path d="M28.5 41.5 L64 68 L99.5 41.5" fill="none" stroke="#0a6cf0" stroke-opacity="0.55" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29 87 L54 63 M99 87 L74 63" fill="none" stroke="#0a6cf0" stroke-opacity="0.25" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

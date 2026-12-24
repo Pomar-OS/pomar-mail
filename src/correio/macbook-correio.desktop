@@ -1,0 +1,24 @@
+[Desktop Entry]
+Type=Application
+Name=Correio
+X-Pomar-Nome=mail
+X-Pomar-Name[en]={mail}
+Name[en]=Mail
+GenericName=Cliente de E-mail
+GenericName[en]=Mail Client
+Comment=Leia e escreva e-mails de iCloud, Gmail, Outlook, Yahoo e outras contas IMAP
+Comment[en]=Read and write e-mail from iCloud, Gmail, Outlook, Yahoo and other IMAP accounts
+Exec=macbook-correio %u
+Icon=macbook-correio
+Terminal=false
+Categories=Network;Email;Office;Qt;
+Keywords=correio;mail;e-mail;email;imap;smtp;gmail;outlook;icloud;caixa de entrada;
+MimeType=x-scheme-handler/mailto;
+StartupWMClass=macbook-correio
+StartupNotify=true
+Actions=nova;
+
+[Desktop Action nova]
+Name=Nova Mensagem
+Name[en]=New Message
+Exec=macbook-correio --nova
