@@ -81,6 +81,18 @@ def separar_citacao_html(html):
     return html, ''
 
 
+def trocar_conteudo(area, w):
+    """QScrollArea.setWidget apaga o conteúdo antigo na hora. Se a troca nasce de um evento de um widget de dentro
+    (Enter num campo, clique num botão ou cartão), o Qt continua tratando o evento num objeto já apagado e o app cai
+    (SIGSEGV). O antigo sai da tela agora e é apagado depois, pelo laço de eventos."""
+    velho = area.takeWidget()
+    area.setWidget(w)
+    if velho is not None:
+        velho.hide()
+        velho.setParent(area)        # takeWidget o deu ao Python; de volta ao Qt, para o deleteLater valer
+        velho.deleteLater()
+
+
 def dir_cache_anexos(chave):
     base = os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache')
     d = os.path.join(base, 'pomar', 'correio', 'anexos', hashlib.sha1(str(chave).encode()).hexdigest()[:12])
@@ -488,7 +500,7 @@ class Leitor(QScrollArea):
         l.setAlignment(Qt.AlignCenter)
         l.setFont(fonte(18, QFont.Medium))
         v.addWidget(l)
-        self.setWidget(w)
+        trocar_conteudo(self, w)
 
     def mostrar(self, msgs, foco=None, abertas=None):
         self.msgs = list(msgs)
@@ -529,7 +541,7 @@ class Leitor(QScrollArea):
             linha.setFixedHeight(1)
             v.addWidget(linha)
         v.addStretch(1)
-        self.setWidget(w)
+        trocar_conteudo(self, w)
         self.verticalScrollBar().setValue(0)
 
     def abrir(self, ident):

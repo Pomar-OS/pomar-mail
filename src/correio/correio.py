@@ -60,7 +60,7 @@ import compor as C         # noqa: E402
 import mime                # noqa: E402
 import motor               # noqa: E402
 from banco import Banco, dir_dados, flags_set   # noqa: E402
-from leitor import Leitor, data_lista           # noqa: E402
+from leitor import Leitor, data_lista, trocar_conteudo           # noqa: E402
 from visual import (AZUL, APARENCIA, CATEGORIAS, CFG_DIR, Botao, cores, css, fonte, glifo, paleta,  # noqa: E402
                     simbolo, tema_escuro)
 
@@ -1517,7 +1517,7 @@ class Janela(QMainWindow):
         h.addWidget(b2)
         h.addWidget(b1)
         v.addLayout(h)
-        self.leitor.setWidget(w)
+        trocar_conteudo(self.leitor, w)
         self.leitor.msgs = []
 
     def _editar_agendada(self, a, lido):
