@@ -1,30 +1,57 @@
 """Diálogos do Correio: Adicionar Conta (provedores do Mail: iCloud, Google, Outlook.com, Yahoo!, Outra Conta de
 Mail…), Ajustes (Geral, Contas, Privacidade, Visualização, Escrever, Assinaturas) e Nova Caixa Inteligente.
-A senha digitada vai direto para o chaveiro, depois que o servidor a aceita; nunca para arquivo."""
+A senha digitada vai direto para o chaveiro, depois que o servidor a aceita; nunca para arquivo.
+Outlook.com e Google: "Entrar com a Microsoft" / "Entrar com o Google" no navegador (oauth.py), sem senha aqui;
+em Ajustes ▸ Contas, "Entrar de novo" se o acesso for revogado."""
 import threading
 import uuid
 
-from PyQt5.QtCore import QObject, Qt, pyqtSignal
+from PyQt5.QtCore import QObject, Qt, QTimer, pyqtSignal
 from PyQt5.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
                              QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMessageBox,
                              QPlainTextEdit, QPushButton, QRadioButton, QSpinBox, QStackedWidget, QTabWidget,
                              QVBoxLayout, QWidget)
 
 import chaveiro
+import diario
 import motor
+import oauth
 from visual import cores, css, fonte
 
 SEGURANCAS = [('ssl', 'TLS/SSL'), ('starttls', 'STARTTLS'), ('nenhuma', 'Nenhuma (só 127.0.0.1)')]
+BOTAO_OAUTH = {'microsoft': 'Entrar com a Microsoft', 'google': 'Entrar com o Google'}
+TEXTO_OAUTH = {'microsoft': 'O Mail abre o navegador na página da Microsoft. Entre na sua conta (Outlook, Hotmail '
+                            'ou Live), permita o acesso ao e-mail e volte para cá: a conta é criada sozinha. A sua '
+                            'senha fica só com a Microsoft.',
+               'google': 'O Mail abre o navegador na página do Google. Entre na sua conta, permita o acesso ao '
+                         'Gmail e volte para cá: a conta é criada sozinha. A sua senha fica só com o Google.'}
+AJUDA_SENHA_APP = ('Use uma senha de app (myaccount.google.com ▸ Segurança ▸ Senhas de app; exige a verificação em '
+                   'duas etapas). A senha normal da conta não funciona por IMAP.')
+SEM_ENTRAR_GOOGLE = 'A entrada pela página do Google não está disponível nesta instalação. '
 
 
 class _Sinal(QObject):
     pronto = pyqtSignal(object, object)
 
 
+_vivos = set()
+
+
 def em_fundo(func, ao_fim):
     """Roda func() numa linha de execução; ao_fim(res, erro) volta na linha da janela."""
     s = _Sinal()
-    s.pronto.connect(lambda r, e: ao_fim(r, e))
+    _vivos.add(s)                  # vive até a resposta chegar (mesmo se quem pediu trocar de sinal)
+
+    def chegou(r, e):
+        try:
+            ao_fim(r, e)
+        except Exception as ex:          # nada de erro calado: vai para o diário e para a tela
+            diario.erro('em_fundo: erro ao mostrar o resultado', exc=True)
+            QMessageBox.warning(None, 'Correio', f'Erro inesperado ({type(ex).__name__}). Detalhes em '
+                                f'{diario.caminho()}.')
+        finally:
+            QTimer.singleShot(0, lambda: _vivos.discard(s))
+    s.pronto.connect(chegou)
 
     def rodar():
         try:
@@ -32,7 +59,8 @@ def em_fundo(func, ao_fim):
         except motor.ErroCorreio as ex:
             r, e = None, str(ex)
         except Exception as ex:
-            r, e = None, f'Erro ({type(ex).__name__}).'
+            diario.erro('em_fundo: erro inesperado', exc=True)
+            r, e = None, f'Erro inesperado ({type(ex).__name__}). Detalhes em {diario.caminho()}.'
         s.pronto.emit(r, e)
     threading.Thread(target=rodar, daemon=True).start()
     return s
@@ -76,7 +104,9 @@ class AdicionarConta(QDialog):
         self.titulo2 = QLabel('')
         self.titulo2.setFont(fonte(15, 63))
         v2.addWidget(self.titulo2)
-        f = QFormLayout()
+        self.campos = QWidget()
+        f = QFormLayout(self.campos)
+        f.setContentsMargins(0, 0, 0, 0)
         f.setLabelAlignment(Qt.AlignRight)
         self.nome = QLineEdit()
         self.nome.setPlaceholderText('Seu Nome')
@@ -88,7 +118,26 @@ class AdicionarConta(QDialog):
         f.addRow('Nome:', self.nome)
         f.addRow('Endereço de E-mail:', self.email)
         f.addRow('Senha:', self.senha)
-        v2.addLayout(f)
+        v2.addWidget(self.campos)
+        # Outlook.com e Google: entrada no navegador (OAuth2), no lugar da senha
+        self.painel_oauth = QWidget()
+        vo = QVBoxLayout(self.painel_oauth)
+        vo.setContentsMargins(0, 4, 0, 4)
+        self.texto_oauth = QLabel('')
+        self.texto_oauth.setWordWrap(True)
+        vo.addWidget(self.texto_oauth)
+        self.b_oauth = QPushButton('')
+        self.b_oauth.setMinimumHeight(34)
+        self.b_oauth.setFont(fonte(14, 63))
+        self.b_oauth.clicked.connect(self._entrar_oauth)
+        vo.addWidget(self.b_oauth)
+        self.b_senha_app = QPushButton('Usar uma senha de app')
+        self.b_senha_app.setFlat(True)
+        self.b_senha_app.clicked.connect(self._usar_senha_app)
+        vo.addWidget(self.b_senha_app, 0, Qt.AlignLeft)
+        v2.addWidget(self.painel_oauth)
+        self.modo_senha = False          # Google: senha de app em vez do navegador
+        self._entrada = None
         self.ajuda = QLabel('')
         self.ajuda.setWordWrap(True)
         self.ajuda.setObjectName('ajuda')
@@ -125,6 +174,7 @@ class AdicionarConta(QDialog):
         fs.addRow('', self.oauth)
         v2.addWidget(self.servidores)
         self.estado = QLabel('')
+        self.estado.setWordWrap(True)
         self.estado.setObjectName('ajuda')
         v2.addWidget(self.estado)
         v2.addStretch(1)
@@ -139,29 +189,164 @@ class AdicionarConta(QDialog):
         self.b_voltar.clicked.connect(lambda: self._passo(0))
         self.b_seguir.clicked.connect(self._seguir)
         v.addWidget(self.botoes)
-        self.setStyleSheet(f'QLabel#ajuda {{ color: {css(cores()["sub"])}; font-size: 12px; }}')
+        self.setStyleSheet(f'QLabel#ajuda {{ color: {css(cores()["sub"])}; font-size: 12px; }}'
+                           'QLabel#erro { color: #e5484d; font-size: 13px; font-weight: 600; }')
 
     def provedor(self):
         return self.grupo.checkedButton().property('chave')
 
+    def provedor_oauth(self):
+        """O provedor OAuth do passo 2 (microsoft/google), ou None quando é por senha."""
+        po = None if self.modo_senha else oauth.DA_CONTA.get(self.provedor())
+        if po == 'google' and not oauth.configurado(po):
+            return None                  # sem o client_secret do Google (cópia pública): senha de app pelo IMAP
+        return po
+
     def _passo(self, n):
+        if n == 0:
+            self._cancelar_entrada()
+            self.modo_senha = False
+            self._mostrar_seguir(True)
         self.pilha.setCurrentIndex(n)
         self.b_voltar.setVisible(n == 1)
         self.b_seguir.setText('Iniciar Sessão' if n == 1 else 'Continuar')
+        self._info('')
         if n == 1:
             p = motor.PROVEDORES[self.provedor()]
+            po = self.provedor_oauth()
             self.titulo2.setText('Adicionar uma Conta de Mail' if self.provedor() == 'outra'
                                  else f'Iniciar sessão na conta {p["nome"]}')
-            self.ajuda.setText(p['ajuda'])
-            self.ajuda.setVisible(bool(p['ajuda']))
+            if self.provedor() == 'gmail' and po is None:
+                ajuda = ('' if self.modo_senha else SEM_ENTRAR_GOOGLE) + AJUDA_SENHA_APP
+            else:
+                ajuda = '' if po else p['ajuda']
+            self.ajuda.setText(ajuda)
+            self.ajuda.setVisible(bool(ajuda))
             self.servidores.setVisible(self.provedor() == 'outra')
-            self.nome.setFocus()
+            self.campos.setVisible(po is None)
+            self.painel_oauth.setVisible(po is not None)
+            self._mostrar_seguir(po is None)
+            if po:
+                self.texto_oauth.setText(TEXTO_OAUTH[po])
+                self.b_oauth.setText(BOTAO_OAUTH[po])
+                self.b_senha_app.setVisible(po == 'google')
+                ok = oauth.configurado(po)
+                self.b_oauth.setEnabled(ok)
+                if not ok:
+                    try:
+                        oauth.client(po)
+                    except oauth.SemClientId as e:
+                        self._erro(str(e), janela=False)
+                self.b_oauth.setFocus()
+            else:
+                self.nome.setFocus()
             self.adjustSize()
 
-    def montar_conta(self):
+    def _mostrar_seguir(self, sim):
+        """Tira/devolve o "Iniciar Sessão" da caixa de botões (esconder não basta: o QDialogButtonBox mostra os
+        botões de novo quando se arruma na primeira vez)."""
+        dentro = self.b_seguir in self.botoes.buttons()
+        if sim and not dentro:
+            self.botoes.addButton(self.b_seguir, QDialogButtonBox.AcceptRole)
+            self.b_seguir.setDefault(True)
+            self.b_seguir.show()
+        elif not sim and dentro:
+            self.botoes.removeButton(self.b_seguir)
+            self.b_seguir.setParent(self)
+            self.b_seguir.hide()
+
+    def _info(self, texto):
+        self.estado.setObjectName('ajuda')
+        self.estado.setStyleSheet('')
+        self.estado.setText(texto)
+
+    def _erro(self, texto, janela=True):
+        """Erro bem visível: em vermelho no diálogo e, nos erros de entrada, também numa caixa de aviso."""
+        diario.erro(f'adicionar conta: {texto}')
+        self.estado.setObjectName('erro')
+        self.estado.setStyleSheet('color: #e5484d; font-weight: 600;')
+        self.estado.setText(texto)
+        if janela and self.isVisible() and texto != 'Entrada cancelada.':
+            QMessageBox.warning(self, 'Adicionar Conta', texto)
+
+    def _usar_senha_app(self):
+        self._cancelar_entrada()
+        self.modo_senha = True
+        self._passo(1)
+
+    def _cancelar_entrada(self):
+        if self._entrada:
+            self._entrada.cancelar()
+            self._entrada = None
+
+    def reject(self):
+        self._cancelar_entrada()
+        super().reject()
+
+    def _entrar_oauth(self, abrir=None):
+        """Entrar com a Microsoft / com o Google: navegador → tokens → testa o IMAP e o SMTP → conta criada.
+        abrir(url): o navegador (os testes passam um falso)."""
+        po = self.provedor_oauth()
+        if self._entrada:                      # o botão vira "Cancelar" enquanto espera
+            self._cancelar_entrada()
+            return
+        try:
+            entrada = oauth.Entrada(po, abrir=abrir or getattr(self, 'abrir_navegador', None))
+        except oauth.ErroOAuth as e:
+            self._erro(str(e))
+            return
+        self._entrada = entrada
+        self.b_oauth.setText('Cancelar')
+        self.b_voltar.setEnabled(False)
+        self._info('Continue no navegador: entre na sua conta e volte ao Mail.')
+
+        def pronto():
+            self.b_oauth.setText(BOTAO_OAUTH[po])
+            self.b_oauth.setEnabled(True)
+            self.b_voltar.setEnabled(True)
+
+        def entrou(res, erro):
+            if self._entrada is not entrada:   # cancelada (ou outra entrada começou)
+                if self._entrada is None:
+                    pronto()
+                    self._erro(erro) if erro and erro != 'Entrada cancelada.' else self._info(erro or '')
+                return
+            self._entrada = None
+            if erro:
+                pronto()
+                self._erro(erro)
+                return
+            conta = self.montar_conta(email_=res['email'], nome=res['nome'] or self.nome.text().strip())
+            conta.update(auth='oauth2', oauth=po)
+            oauth.lembrar(conta['id'], res['acesso'], res['validade'])
+            refresh = res['refresh']
+            self.b_oauth.setEnabled(False)
+            self._info(f"Verificando a conta {res['email']}…")
+
+            def testado(_r, erro2):
+                pronto()
+                if erro2:
+                    oauth.esquecer(conta)
+                    self._erro(erro2)
+                    return
+                try:
+                    oauth.guardar_refresh(conta, refresh)
+                except chaveiro.SemChaveiro as e:
+                    oauth.esquecer(conta)
+                    self._erro(f'{e} A entrada não foi guardada.')
+                    return
+                self.conta = conta
+                self.accept()
+            if self.testar:
+                self._sinal = em_fundo(lambda: motor.testar_conta(conta, None), testado)
+            else:
+                testado(True, None)
+        self._sinal = em_fundo(entrada.executar, entrou)
+
+    def montar_conta(self, email_=None, nome=None):
         k = self.provedor()
         p = motor.PROVEDORES[k]
-        email_ = self.email.text().strip()
+        email_ = (email_ or self.email.text()).strip()
         if k == 'outra':
             dom = email_.split('@')[-1]
             imap = (self.imap_host.text().strip() or f'imap.{dom}', self.imap_porta.value(), self.imap_seg.currentData())
@@ -169,7 +354,8 @@ class AdicionarConta(QDialog):
         else:
             imap, smtp = p['imap'], p['smtp']
         return dict(id=uuid.uuid4().hex[:10], provedor=k, descricao=p['nome'] if k != 'outra' else
-                    email_.split('@')[-1].split('.')[0].capitalize(), nome=self.nome.text().strip(), email=email_,
+                    email_.split('@')[-1].split('.')[0].capitalize(),
+                    nome=self.nome.text().strip() if nome is None else nome, email=email_,
                     usuario=self.usuario.text().strip() or email_, imap=list(imap), smtp=list(smtp),
                     auth='oauth2' if (k == 'outra' and self.oauth.isChecked()) else 'senha',
                     salvar_enviadas=p['salvar_enviadas'], assinatura='')
@@ -178,12 +364,15 @@ class AdicionarConta(QDialog):
         if self.pilha.currentIndex() == 0:
             self._passo(1)
             return
+        if self.provedor_oauth():
+            self._entrar_oauth()
+            return
         if '@' not in self.email.text() or (not self.senha.text() and not self.oauth.isChecked()):
-            self.estado.setText('Digite o endereço de e-mail e a senha.')
+            self._info('Digite o endereço de e-mail e a senha.')
             return
         conta = self.montar_conta()
         senha = self.senha.text()
-        self.estado.setText('Verificando as informações da conta…')
+        self._info('Verificando as informações da conta…')
         for w in (self.b_seguir, self.b_voltar):
             w.setEnabled(False)
 
@@ -191,13 +380,13 @@ class AdicionarConta(QDialog):
             for w in (self.b_seguir, self.b_voltar):
                 w.setEnabled(True)
             if erro:
-                self.estado.setText(erro)
+                self._erro(erro)
                 return
             try:
                 if conta['auth'] == 'senha':
                     chaveiro.gravar(conta['id'], 'imap', senha, f"Correio: {conta['email']} (IMAP e SMTP)")
             except chaveiro.SemChaveiro as e:
-                self.estado.setText(f'{e} A senha não foi guardada.')
+                self._erro(f'{e} A senha não foi guardada.')
                 return
             self.senha.clear()
             self.conta = conta
@@ -207,6 +396,66 @@ class AdicionarConta(QDialog):
                                    fim)
         else:
             fim(True, None)
+
+
+class NovaCaixa(QDialog):
+    """Nova Caixa de Correio…: conta, onde fica (no topo ou dentro de outra caixa, a mesma árvore da barra lateral)
+    e o nome."""
+
+    def __init__(self, pai, ctl, cid, dentro=None, nomes=None):
+        super().__init__(pai)
+        self.ctl, self.nomes = ctl, nomes or {}
+        self.setWindowTitle('Nova Caixa de Correio')
+        self.setMinimumWidth(380)
+        f = QFormLayout(self)
+        self.c_conta = QComboBox()
+        for c in ctl.contas():
+            self.c_conta.addItem(c.get('descricao') or c['email'], c['id'])
+        self.c_conta.setCurrentIndex(max(0, self.c_conta.findData(cid)))
+        self.c_onde = QComboBox()
+        self.c_nome = QLineEdit()
+        self.c_nome.setPlaceholderText('Nome da caixa')
+        f.addRow('Conta:', self.c_conta)
+        f.addRow('Onde:', self.c_onde)
+        f.addRow('Nome:', self.c_nome)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.button(QDialogButtonBox.Ok).setText('OK')
+        bb.button(QDialogButtonBox.Cancel).setText('Cancelar')
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        self.b_ok = bb.button(QDialogButtonBox.Ok)
+        f.addRow(bb)
+        self.c_conta.currentIndexChanged.connect(lambda _: self._encher_onde(None))
+        self.c_nome.textChanged.connect(lambda t: self.b_ok.setEnabled(bool(t.strip())))
+        self.b_ok.setEnabled(False)
+        self._encher_onde(dentro)
+
+    def _encher_onde(self, dentro):
+        import motor
+        self.c_onde.clear()
+        cid = self.conta()
+        rot = self.c_conta.currentText()
+        self.c_onde.addItem(f'{rot} (no topo)', None)
+
+        def andar(nos, nivel):
+            for n in nos:
+                p = n['pasta']
+                if p:
+                    r = self.nomes.get(p.get('especial') or '') or n['rotulo']
+                    self.c_onde.addItem('    ' * (nivel + 1) + r, p['nome'])
+                andar(n['filhos'], nivel + 1)
+        andar(motor.arvore_pastas(self.ctl.banco.pastas(cid)), 0)
+        i = self.c_onde.findData(dentro) if dentro else 0
+        self.c_onde.setCurrentIndex(max(0, i))
+
+    def conta(self):
+        return self.c_conta.currentData()
+
+    def pai(self):
+        return self.c_onde.currentData()
+
+    def nome(self):
+        return self.c_nome.text().strip()
 
 
 class NovaInteligente(QDialog):
@@ -345,6 +594,20 @@ class Ajustes(QDialog):
         self.fc.addRow('Servidor de Entrada:', self.c_imap)
         self.fc.addRow('Servidor de Saída:', self.c_smtp)
         self.fc.addRow('Senha:', self.c_senha)
+        self.c_oauth = QWidget()                     # contas com entrada no navegador (OAuth2)
+        ho = QHBoxLayout(self.c_oauth)
+        ho.setContentsMargins(0, 0, 0, 0)
+        self.c_oauth_txt = QLabel('')
+        self.b_reentrar = QPushButton('Entrar de novo')
+        self.b_reentrar.clicked.connect(self._reentrar)
+        ho.addWidget(self.c_oauth_txt, 1)
+        ho.addWidget(self.b_reentrar)
+        self.fc.addRow('Entrada:', self.c_oauth)
+        self.c_estado = QLabel('')
+        self.c_estado.setWordWrap(True)
+        self.c_estado.setStyleSheet(f'color: {css(cores()["sub"])};')
+        self.fc.addRow('', self.c_estado)
+        self._reentrada = None
         self.fc.addRow('', self.c_enviadas)
         bl = QHBoxLayout()
         self.b_add = QPushButton('Adicionar Conta…')
@@ -467,6 +730,54 @@ class Ajustes(QDialog):
         self.c_imap.setText(f"{c['imap'][0]}:{c['imap'][1]} ({seg.get(c['imap'][2], c['imap'][2])})")
         self.c_smtp.setText(f"{c['smtp'][0]}:{c['smtp'][1]} ({seg.get(c['smtp'][2], c['smtp'][2])})")
         self.c_enviadas.setChecked(c.get('salvar_enviadas', True))
+        po = oauth.provedor_de(c)
+        for w in (self.c_senha, self.fc.labelForField(self.c_senha)):
+            w.setVisible(po is None)
+        for w in (self.c_oauth, self.fc.labelForField(self.c_oauth)):
+            w.setVisible(po is not None)
+        if po:
+            self.c_oauth_txt.setText(f"{oauth.PROVEDORES[po]['nome']}, no navegador (OAuth2)")
+        self.c_estado.setText('')
+
+    def _reentrar(self, abrir=None):
+        """Entrar de novo (refresh token revogado ou vencido): a mesma entrada no navegador, com o endereço já
+        sugerido; grava o refresh token novo e pede uma sincronização."""
+        if self._reentrada:
+            self._reentrada.cancelar()
+            return
+        c = self._conta(self._ant) if self._ant else None
+        po = oauth.provedor_de(c) if c else None
+        if not po:
+            return
+        try:
+            entrada = oauth.Entrada(po, dica=c['email'], abrir=abrir or getattr(self, 'abrir_navegador', None))
+        except oauth.ErroOAuth as e:
+            diario.erro(f'entrar de novo: {e}') or self.c_estado.setText(str(e))
+            return
+        self._reentrada = entrada
+        self.b_reentrar.setText('Cancelar')
+        self.c_estado.setText('Continue no navegador: entre na sua conta e volte ao Mail.')
+
+        def fim(res, erro):
+            if self._reentrada is entrada:
+                self._reentrada = None
+            self.b_reentrar.setText('Entrar de novo')
+            if erro:
+                diario.erro(f'entrar de novo: {erro}') or self.c_estado.setText(erro)
+                return
+            if res['email'].lower() != c['email'].lower():
+                self.c_estado.setText(f"Você entrou com outra conta ({res['email']}). Entre com {c['email']}.")
+                return
+            try:
+                oauth.guardar_refresh(c, res['refresh'])
+            except chaveiro.SemChaveiro as e:
+                self.c_estado.setText(str(e))
+                return
+            oauth.lembrar(c['id'], res['acesso'], res['validade'])
+            self.c_estado.setText('Pronto: a conta voltou a funcionar.')
+            if hasattr(self.ctl, 'sincronizar'):
+                self.ctl.sincronizar(c['id'])
+        self._sinal = em_fundo(entrada.executar, fim)
 
     def _mostrar_ass(self, i):
         if self._ass_ant:

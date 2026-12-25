@@ -10,12 +10,22 @@ Binário: `macbook-correio` (`macbook-correio mailto:...` abre uma Nova Mensagem
 
 - **Contas** IMAP/SMTP com TLS (TLS direto ou STARTTLS): iCloud, Google, Outlook.com, Yahoo! e Outra Conta de
   Mail… (servidores à mão). Sem TLS, só para 127.0.0.1.
+- **Entrar com a Microsoft / com o Google** (Outlook.com, Hotmail, Live e Gmail): a entrada é no navegador, pelo
+  OAuth2; o Correio nunca vê a senha. Ver "OAuth2" abaixo.
 - **Senhas só no chaveiro** do sistema, pelo Secret Service (python3-secretstorage, sessão cifrada). No Plasma quem
   responde é o KWallet (kwalletd5 implementa a API). Nunca em arquivo, log, linha de comando ou saída de teste.
   A senha só é gravada depois que o servidor a aceita.
 - **Barra lateral**: Favoritos (Caixa de Entrada unificada, com cada conta embaixo quando há mais de uma; VIPs;
   Sinalizadas; Rascunhos; Enviadas; Lembrar-me e Enviar Depois quando há itens), Caixas Inteligentes e as caixas
-  de cada conta (Caixa de Entrada, Rascunhos, Enviadas, Lixo Eletrônico, Lixo, Arquivo e as outras), com as não lidas.
+  de cada conta em árvore, como no Mail: as especiais primeiro (Caixa de Entrada, Rascunhos, Enviadas, Lixo
+  Eletrônico, Lixo, Arquivo), depois as outras em ordem natural ("2 - …" antes de "10 - …", sem acento e sem caixa);
+  subpastas dentro da mãe, com triângulo (aberta/fechada lembrada por conta), mãe \Noselect visível e não
+  selecionável, não lidas em cada uma. Caixas parecidas com as especiais (um "Trash" além do "Deleted") ficam com o
+  próprio nome. "Mover para" usa a mesma árvore.
+- **Caixas de correio** (menu Caixa de Correio e clique direito na caixa): Nova Caixa de Correio… (escolhe a conta e
+  a mãe), Renomear Caixa de Correio… (RENAME: as subpastas vão junto) e Apagar Caixa de Correio… (a confirmação diz
+  quantas mensagens e subpastas, contadas no servidor; as mensagens vão antes para o Lixo da conta, das subpastas mais
+  fundas para cima, e só então a caixa é apagada no servidor). As especiais não podem ser renomeadas nem apagadas.
 - **Lista**: remetente (destinatário em Enviadas/Rascunhos), assunto, prévia de 2 linhas (0–5 em Ajustes), data
   como no Mail (14:05, Ontem, terça-feira, 12/10/26), ponto azul, estrela de VIP, bandeiras nas 7 cores do Mail
   (`$MailFlagBit0-2`, as mesmas do Mail, então as cores batem com o Mac e o iPhone), clipe de anexo e conversas
@@ -52,37 +62,96 @@ Binário: `macbook-correio` (`macbook-correio mailto:...` abre uma Nova Mensagem
   Marcar Todas como Lidas, VIPs, Fonte Original (⌥⌘U), Salvar Como… (.eml), Salvar Anexos…, Imprimir (⌘P),
   tema claro/escuro (~/.config/macbook-aparencia), uma instância só, mailto:.
 
+## Diário (diagnóstico)
+
+`~/.local/state/pomar/correio.log` (0600, até 2 × 256 KB): cada passo da entrada OAuth2 (navegador aberto, volta
+ao localhost, troca do código, escopos concedidos, renovação) e das conexões IMAP/SMTP, e os erros. Nunca leva
+tokens, códigos, segredos nem senhas (são cortados antes de gravar). Os erros de entrada também aparecem em
+vermelho no diálogo, numa caixa de aviso e na própria página do navegador.
+
 ## Cache
 
 `~/.local/share/pomar/correio/correio.db` (SQLite em WAL, 0600): cabeçalhos, marcadores, corpos (os pequenos e
 recentes vêm junto, para a prévia; os outros ao abrir), índice de busca, histórico de endereços, Enviar Depois e
-Lembrar-me. Mensagens até 1 MB guardam o bruto comprimido (anexos sem rede); nas maiores, o anexo é baixado sozinho
+Lembrar-me. As prévias que faltam (mensagens grandes, ou além das 60 por pasta da
+sincronização) são pedidas só para as linhas visíveis da lista, até 40 por vez, com os primeiros 64 KB de cada
+mensagem (`BODY.PEEK[]<0.65536>`, não marca como lida); text/plain vazio usa o HTML. Mensagens até 1 MB guardam o bruto comprimido (anexos sem rede); nas maiores, o anexo é baixado sozinho
 (`BODY.PEEK[seção]`) quando você o abre. Mensagens acima de 8 MB só baixam com o botão. Anexos abertos ficam em
 `~/.cache/pomar/correio/anexos` (0600). Configuração (sem senhas) em `~/.config/macbook-correio.json`.
 
 ## Contas: Gmail, iCloud, Yahoo, Outlook
 
-- **Gmail**: precisa de uma **senha de app** (Conta Google ▸ Segurança ▸ Verificação em duas etapas ▸ Senhas de
-  app). A senha normal não funciona por IMAP. Gmail já guarda as enviadas: o Correio não duplica.
+- **Google (Gmail)**: botão "Entrar com o Google" (OAuth2, abaixo), só quando o computador tem o client ID **e** o
+  `client_secret` de um cliente OAuth do Google (o Google não troca o código pelo token sem o segredo). Sem eles (a
+  cópia pública traz só o client ID, com o segredo vazio), o botão some: o diálogo diz em uma linha que a entrada
+  pelo Google não está disponível e já mostra os campos da senha de app. Com o botão, também dá para escolher
+  "Usar uma senha de app" (Conta Google ▸ Segurança ▸ Verificação em duas etapas ▸ Senhas de app; a senha normal
+  não funciona por IMAP). Gmail já guarda as enviadas: o Correio não duplica.
+- **Outlook.com / Hotmail / Live**: botão "Entrar com a Microsoft" (OAuth2). A Microsoft desligou a senha
+  (autenticação básica) para IMAP/SMTP das contas pessoais.
 - **iCloud**: senha de app em appleid.apple.com ▸ Iniciar Sessão e Segurança ▸ Senhas Específicas de App.
 - **Yahoo!**: senha de app em Segurança da Conta ▸ Gerar senha de app.
-- **Outlook.com / Hotmail / Live**: a Microsoft desligou a senha (autenticação básica) para IMAP/SMTP das contas
-  pessoais; precisa de OAuth2. Fica o gancho abaixo.
 
-### Gancho OAuth2 (XOAUTH2)
+## OAuth2 (oauth.py)
 
-Nada foi registrado em provedor nenhum: OAuth precisa de um client ID do dono. O motor já fala XOAUTH2 no IMAP, no
-IDLE e no SMTP para contas com `"auth": "oauth2"` (Outra Conta ▸ "Autenticar com OAuth2"). O token de acesso vem de:
+Como no Mail do macOS: escolha o provedor ▸ "Entrar com a Microsoft"/"Entrar com o Google" ▸ o navegador abre a
+página do provedor ▸ você entra e permite ▸ a página diz "Pronto, pode voltar ao Mail" ▸ a conta aparece com o nome
+e o endereço já preenchidos (vêm do id_token).
 
-1. `motor.registrar_oauth(func)`: `func(conta)` devolve o token (um módulo que faça o fluxo OAuth com o client ID
-   registrado pelo dono, e a renovação com o refresh token, guardado no chaveiro); ou
-2. um item no chaveiro com os atributos `application=pomar-correio`, `conta=<id>`, `tipo=oauth2` (por exemplo,
-   colocado por uma ferramenta externa).
+- Fluxo Authorization Code com **PKCE (S256)**, cliente público (app de desktop). A resposta volta para um servidor
+  HTTP de uma vez só em 127.0.0.1/::1, porta livre qualquer, pelo endereço `http://localhost:<porta>/`; o `state`
+  é conferido (resposta com outro `state` é recusada). Espera até 5 minutos; o botão vira "Cancelar".
+- Escopos: Microsoft `https://outlook.office.com/IMAP.AccessAsUser.All https://outlook.office.com/SMTP.Send
+  offline_access openid email profile` (autoridade `consumers`: contas pessoais); Google
+  `https://mail.google.com/ openid email profile`, com `access_type=offline&prompt=consent`.
+- Servidores: Outlook `outlook.office365.com:993` (TLS) e `smtp-mail.outlook.com:587` (STARTTLS); Gmail
+  `imap.gmail.com:993` e `smtp.gmail.com:465` (TLS). Autenticação XOAUTH2 no IMAP, no IDLE e no SMTP.
+- **Só o refresh token vai para o chaveiro** (item `application=pomar-correio, conta=<id>, tipo=oauth2-refresh`),
+  e só depois que o IMAP e o SMTP aceitam a entrada. O token de acesso fica na memória, com a validade; vencido, ou
+  recusado pelo servidor, é renovado sozinho (e o pedido, repetido uma vez). Se o provedor devolve um refresh token
+  novo (rotação), ele substitui o antigo. Remover a conta apaga o item.
+- Google com "consentimento granular": se a caixa de acesso ao Gmail ficar desmarcada, o Correio avisa ("Faltou
+  permitir o acesso ao e-mail") em vez de criar uma conta que não entra.
+- Acesso revogado (senha trocada, app removido da conta): a barra de estado pede Ajustes ▸ Contas ▸ **Entrar de
+  novo**, que refaz a entrada com o endereço sugerido.
+- Uma conta "Outra Conta de Mail…" com "Autenticar com OAuth2" continua lendo o token de acesso de um item
+  `tipo=oauth2` no chaveiro (posto por uma ferramenta externa).
+
+### Onde ficam os client IDs
+
+Nada de client ID no código. O Correio lê, nesta ordem (o último vale mais):
+
+1. `/usr/local/share/pomar/correio/oauth.json`: o do sistema. O `instalar.sh` o instala só se existir um
+   `correio/oauth.json` preenchido no repositório (modelo vazio: `oauth.json.exemplo`).
+2. `~/.config/macbook-correio/oauth.json`: o do usuário.
+
+```json
+{"microsoft": {"client_id": "…"}, "google": {"client_id": "…", "client_secret": "…"}}
+```
+
+- **Microsoft** (portal Azure ▸ Registros de aplicativo): contas pessoais da Microsoft; plataforma "Aplicativos
+  móveis e de área de trabalho" com o URI de redirecionamento `http://localhost` (a Microsoft aceita qualquer
+  porta nele). Sem segredo de cliente. As permissões são pedidas na entrada (consentimento dinâmico); se quiser
+  listá-las: Microsoft Graph ▸ delegadas ▸ `IMAP.AccessAsUser.All`, `SMTP.Send`, `offline_access`, `openid`,
+  `email`, `profile`.
+- **Google** (Google Cloud ▸ APIs e serviços ▸ Credenciais): ID do cliente OAuth do tipo "App para computador";
+  tela de consentimento com o escopo `https://mail.google.com/`. O "client secret" desse tipo de app vai no
+  arquivo do computador (o Google o trata como pouco secreto, mas o Pomar não o publica). Enquanto o app estiver "Em teste", só entram os
+  usuários de teste cadastrados, e o refresh token vence em 7 dias.
+
+O `client_secret` do Google não entra em repositório nenhum: fica só no `oauth.json` do computador. O
+`instalar.sh` junta o `oauth.json` do repositório ao instalado e, se o computador já tem um `client_secret` (e o
+repositório não), mantém o par ID + segredo do computador. Quem quiser o botão numa instalação própria cria o seu
+cliente "App para computador" e põe ID e segredo num dos dois arquivos acima.
+
+Sem client ID da Microsoft, o botão "Entrar com a Microsoft" fica desligado e o Correio explica onde colocá-lo. Sem
+o cliente do Google (ID e segredo), o Gmail vai direto para a senha de app.
 
 ## Testes
 
 `python3 teste_correio.py [/usr/local/bin/macbook-correio]` — offscreen, **sem rede**: `servidor_falso.py` sobe um
-IMAP4rev1 (IDLE, MOVE, UIDPLUS, SPECIAL-USE, STARTTLS, APPEND, XOAUTH2) e um SMTP (AUTH, STARTTLS) em 127.0.0.1;
+IMAP4rev1 (IDLE, MOVE, UIDPLUS, SPECIAL-USE, STARTTLS, APPEND, XOAUTH2), um SMTP (AUTH, STARTTLS, XOAUTH2) e um
+OAuth2 falso (autorização e token, com PKCE, renovação, rotação e revogação) em 127.0.0.1;
 `amostras.py` gera as mensagens (texto, newsletter HTML com imagens remotas, script, iframe e pixel de rastreio,
 anexos, imagem cid:, conversa de 3, assuntos UTF-8 e encoded-words ISO-8859-1). O chaveiro é o da memória e uma
 trava recusa qualquer conexão fora de 127.0.0.1 (o último caso confere que ninguém tentou). TLS é testado com um
@@ -92,7 +161,7 @@ certificado próprio gerado pelo openssl na hora (e que sem a CA o certificado �
 
 ## Limites
 
-- Sem Exchange (EWS) e sem OAuth pronto (ver o gancho). Outlook.com pessoal não entra por senha.
+- Sem Exchange (EWS). OAuth2 só para Microsoft (contas pessoais) e Google, e só com os client IDs no oauth.json.
 - Enviar Depois e Lembrar-me só disparam com o app aberto (o Mail também precisa dele, ou do iCloud).
 - Sem Desfazer (⌘Z) para Apagar/Mover; sem regras de filtro; sem S/MIME/PGP.
 - O HTML é o do QTextDocument: tabelas, cores, fontes e imagens, mas CSS limitado (sem float, flex, max-width);

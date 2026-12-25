@@ -81,10 +81,34 @@ def separar_citacao_html(html):
     return html, ''
 
 
+class Fundo(QWidget):
+    """Conteúdo do leitor (e de outras áreas roláveis): pinta o próprio fundo, opaco, em cada pintura.
+
+    No Plasma com o Kvantum e a composição do KWin, o estilo desliga o preenchimento do fundo dos conteúdos de
+    áreas roláveis (autoFillBackground e o fundo da folha de estilo não valem). Sem fundo, o Qt desenhava a mensagem
+    nova por cima dos pixels da anterior: cabeçalhos, faixas e corpos sobrepostos. Aqui o fundo não depende do
+    estilo: WA_OpaquePaintEvent + fillRect com a cor do papel do tema."""
+
+    def __init__(self, cor=None):
+        super().__init__()
+        self.setObjectName('leitor')
+        self._cor = cor
+        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.fillRect(e.rect(), self._cor or cores()['papel'])
+        p.end()
+
+
 def trocar_conteudo(area, w):
     """QScrollArea.setWidget apaga o conteúdo antigo na hora. Se a troca nasce de um evento de um widget de dentro
     (Enter num campo, clique num botão ou cartão), o Qt continua tratando o evento num objeto já apagado e o app cai
     (SIGSEGV). O antigo sai da tela agora e é apagado depois, pelo laço de eventos."""
+    # fundo pintado pelo próprio widget (QWidget#leitor no estilo): sem ele, com alguns estilos (Kvantum), sobra na
+    # tela o desenho do conteúdo anterior por baixo do novo (textos sobrepostos)
+    w.setAttribute(Qt.WA_StyledBackground, True)
+    w.setAutoFillBackground(True)
     velho = area.takeWidget()
     area.setWidget(w)
     if velho is not None:
@@ -487,12 +511,24 @@ class Leitor(QScrollArea):
         self.cartoes = []
         self.liberados = set()
         self.citacoes = set()
+        self.viewport().setAutoFillBackground(True)
         self.vazio()
         remoto().chegou.connect(lambda *_: self._remoto_chegou())
 
     def vazio(self, texto='Nenhuma Mensagem Selecionada'):
+        """O aviso do meio ("Nenhuma Mensagem Selecionada"): um widget só, que só troca o texto quando já está na
+        tela (a lista é refeita muitas vezes durante a sincronização; nada de empilhar avisos)."""
         self.msgs, self.cartoes = [], []
-        w = QWidget()
+        atual = self.widget()
+        if atual is not None and atual.property('aviso'):
+            l = atual.findChild(QLabel, 'vazio')
+            if l is not None:
+                if l.text() != texto:
+                    l.setText(texto)
+                    atual.update()
+                return
+        w = Fundo()
+        w.setProperty('aviso', True)
         w.setObjectName('leitor')
         v = QVBoxLayout(w)
         l = QLabel(texto)
@@ -513,8 +549,7 @@ class Leitor(QScrollArea):
         self._montar()
 
     def _montar(self):
-        w = QWidget()
-        w.setObjectName('leitor')
+        w = Fundo()
         v = QVBoxLayout(w)
         v.setContentsMargins(0, 0, 0, 0)
         v.setSpacing(0)
@@ -554,18 +589,27 @@ class Leitor(QScrollArea):
         self._montar()
         self.verticalScrollBar().setValue(pos)
 
+    @staticmethod
+    def _assinatura(msgs):
+        return tuple((m['id'], m.get('flags'), m.get('tem_corpo'), m.get('anexo')) for m in msgs)
+
     def recarregar(self):
+        """Relê as mensagens mostradas; só remonta se algo delas mudou (a lista é refeita a cada segundo durante a
+        sincronização: remontar sempre fazia a leitura piscar e voltar ao topo)."""
         if self.msgs:
             novas = []
             for m in self.msgs:
                 x = self.banco.msg(m['id'])
                 if x:
                     novas.append(x)
+            mudou = self._assinatura(novas) != self._assinatura(self.msgs)
             self.msgs = novas
-            if self.msgs:
-                self._montar()
-            else:
+            if not self.msgs:
                 self.vazio()
+            elif mudou:
+                pos = self.verticalScrollBar().value()
+                self._montar()
+                self.verticalScrollBar().setValue(pos)
 
     # ---------- conteúdo remoto
     def remoto_liberado(self, m):

@@ -2,8 +2,9 @@
 
 - Contas IMAP/SMTP com TLS: 'ssl' (TLS direto, 993/465) ou 'starttls' (143/587). 'nenhuma' só é aceita para
   127.0.0.1/localhost (relés locais e os testes).
-- Autenticação por senha (LOGIN / AUTH) ou pelo gancho OAuth2 (XOAUTH2): o token vem de `registrar_oauth(func)` ou
-  de um item 'oauth2' no chaveiro. Nada é registrado em provedor nenhum: o OAuth precisa de um client ID do dono.
+- Autenticação por senha (LOGIN / AUTH) ou por OAuth2 (XOAUTH2): o token vem de `registrar_oauth(func, esquecer)`
+  (oauth.py: Entrar com a Microsoft / com o Google) ou de um item 'oauth2' no chaveiro. Token recusado pelo
+  servidor: esquecer(conta) e uma segunda tentativa com um token renovado.
 - Sincronizar: pastas (LIST com SPECIAL-USE, ou pelo nome), novos UIDs, marcadores, apagadas no servidor,
   UIDVALIDITY. Os corpos pequenos vêm junto (a prévia de duas linhas); os outros, ao abrir.
 - Mover, Arquivar, Apagar (para o Lixo), Spam, marcadores (\\Seen, \\Flagged e as cores do Mail: $MailFlagBit0-2),
@@ -24,6 +25,7 @@ import time
 import traceback
 
 import chaveiro
+import diario
 import mime
 from banco import Banco, flags_set
 
@@ -32,6 +34,7 @@ LIMITE_INICIAL = {'inbox': 1500}  # quantas mensagens trazer na primeira vez (po
 LIMITE_PADRAO = 400
 PREVIA_MAX = 200 * 1024          # corpos até este tamanho vêm junto com o cabeçalho
 PREVIA_N = 60                    # quantos corpos por pasta em cada sincronização
+PARCIAL = 64 * 1024              # prévia das mensagens sem corpo: os primeiros 64 KB bastam para o texto/HTML
 GRANDE = 8 * 1024 * 1024         # acima disso, só baixa com o botão "Baixar Mensagem Completa"
 CAMPOS = 'FROM TO CC SUBJECT DATE MESSAGE-ID IN-REPLY-TO REFERENCES REPLY-TO CONTENT-TYPE LIST-UNSUBSCRIBE LIST-ID'
 
@@ -47,12 +50,11 @@ PROVEDORES = {
                    ajuda='Use uma senha de app criada em appleid.apple.com ▸ Iniciar Sessão e Segurança.'),
     'gmail': dict(nome='Google', imap=('imap.gmail.com', 993, 'ssl'), smtp=('smtp.gmail.com', 465, 'ssl'),
                   usuario='email', salvar_enviadas=False,
-                  ajuda='Use uma senha de app (myaccount.google.com ▸ Segurança ▸ Senhas de app; exige a '
-                        'verificação em duas etapas). A senha normal da conta não funciona por IMAP.'),
+                  ajuda='A entrada é pela página do Google, no navegador. A sua senha fica só com o Google.'),
     'outlook': dict(nome='Outlook.com', imap=('outlook.office365.com', 993, 'ssl'),
                     smtp=('smtp-mail.outlook.com', 587, 'starttls'), usuario='email', salvar_enviadas=False,
-                    ajuda='A Microsoft exige OAuth2 nas contas pessoais (Outlook, Hotmail, Live): por senha só '
-                          'funciona onde a autenticação básica ainda é aceita. Veja o README (gancho XOAUTH2).'),
+                    ajuda='Outlook.com, Hotmail e Live: a entrada é pela página da Microsoft, no navegador. A sua '
+                          'senha fica só com a Microsoft.'),
     'yahoo': dict(nome='Yahoo!', imap=('imap.mail.yahoo.com', 993, 'ssl'), smtp=('smtp.mail.yahoo.com', 465, 'ssl'),
                   usuario='email', salvar_enviadas=True,
                   ajuda='Use uma senha de app (Segurança da Conta ▸ Gerar senha de app).'),
@@ -74,14 +76,93 @@ USO_ESPECIAL = {'\\sent': 'sent', '\\drafts': 'drafts', '\\trash': 'trash', '\\j
 
 _oauth = []
 
+# ordem das caixas especiais na barra lateral (a do Mail do macOS)
+ORDEM_ESPECIAL = ['inbox', 'drafts', 'sent', 'junk', 'trash', 'archive', 'all']
+
+
+def chave_natural(texto):
+    """Ordem "natural": sem acento e sem caixa, e os números pelo valor (2 antes de 10)."""
+    import unicodedata
+    t = ''.join(c for c in unicodedata.normalize('NFKD', texto or '') if not unicodedata.combining(c)).casefold()
+    return [(0, int(x), '') if x.isdigit() else (1, 0, x) for x in re.split(r'(\d+)', t) if x != '']
+
+
+def arvore_pastas(pastas):
+    """As caixas de uma conta (linhas da tabela pastas) → árvore para a barra lateral e o menu Mover para.
+
+    Cada nó: dict(caminho, rotulo, pasta (a linha, ou None num pai que não existe como caixa: \\Noselect), filhos).
+    Hierarquia pelo delimitador de cada caixa ('Inbox/4 - Linux/Basic Linux' fica dentro de 'Inbox' e de
+    '4 - Linux'); pais que faltam entram como grupos (não selecionáveis). Caixas especiais primeiro, na ordem do
+    Mail; as especiais que só estão dentro de um grupo (o [Gmail]/… do Google) sobem para a raiz. O resto em ordem
+    natural. Caixas parecidas com as especiais (um 'Trash' além do 'Deleted' com \\Trash) ficam com o próprio nome.
+    O rótulo das especiais é o nome do Mail (Caixa de Entrada, Enviadas...): quem chama traduz pelo 'especial'."""
+    nos = {}
+    raiz = []
+
+    def no(caminho, rotulo):
+        if caminho not in nos:
+            nos[caminho] = dict(caminho=caminho, rotulo=rotulo, pasta=None, filhos=[])
+        return nos[caminho]
+    for p in pastas:
+        d = p.get('delim') or ''
+        partes = p['nome'].split(d) if d else [p['nome']]
+        n = no(p['nome'], partes[-1])
+        n['pasta'] = p
+    for p in pastas:
+        d = p.get('delim') or ''
+        partes = p['nome'].split(d) if d else [p['nome']]
+        filho = nos[p['nome']]
+        for i in range(len(partes) - 1, 0, -1):
+            pai_c = d.join(partes[:i])
+            pai = nos.get(pai_c)
+            criado = pai is None
+            pai = pai or no(pai_c, partes[i - 1])
+            if filho not in pai['filhos']:
+                pai['filhos'].append(filho)
+            if not criado:
+                break
+            filho = pai
+    filhos = {id(f) for n in nos.values() for f in n['filhos']}
+    raiz = [n for n in nos.values() if id(n) not in filhos]
+
+    def esp(n):
+        return (n['pasta'] or {}).get('especial') or ''
+    # especiais dentro de grupos que não são caixas ([Gmail]): sobem para a raiz
+    for g in [n for n in nos.values() if n['pasta'] is None]:
+        for f in [f for f in g['filhos'] if esp(f) in ORDEM_ESPECIAL]:
+            g['filhos'].remove(f)
+            raiz.append(f)
+    raiz = [n for n in raiz if n['pasta'] is not None or n['filhos']]
+
+    def ordenar(lst):
+        lst.sort(key=lambda n: (ORDEM_ESPECIAL.index(esp(n)) if esp(n) in ORDEM_ESPECIAL else 99,
+                                chave_natural(n['rotulo'])))
+        for n in lst:
+            ordenar(n['filhos'])
+        return lst
+    return ordenar(raiz)
+
+
+class Interrompido(Exception):
+    """O app está fechando: o trabalhador larga a tarefa no meio (sem falar com a janela, que já não existe)."""
+
 
 class ErroCorreio(Exception):
     """Erro com texto para o usuário (sem senha e sem detalhes de protocolo demais)."""
 
 
-def registrar_oauth(func):
-    """Gancho OAuth2: func(conta) → token de acesso (str). Sem gancho, usa o item 'oauth2' do chaveiro."""
-    _oauth[:] = [func]
+def registrar_oauth(func, esquecer=None):
+    """Gancho OAuth2: func(conta) → token de acesso (str); esquecer(conta) descarta o token que o servidor recusou
+    (o próximo func renova). Sem gancho, usa o item 'oauth2' do chaveiro."""
+    _oauth[:] = [func, esquecer]
+
+
+def esquecer_oauth(conta):
+    """O servidor recusou o token: avisa o gancho. True se vale tentar de novo (com um token renovado)."""
+    if len(_oauth) > 1 and _oauth[1]:
+        _oauth[1](conta)
+        return True
+    return False
 
 
 def token_oauth(conta):
@@ -89,12 +170,42 @@ def token_oauth(conta):
         return _oauth[0](conta)
     t = chaveiro.ler(conta['id'], 'oauth2')
     if not t:
-        raise ErroCorreio('Esta conta usa OAuth2, mas não há token. Veja o README (gancho XOAUTH2).')
+        raise ErroCorreio('Esta conta usa OAuth2, mas não há token. Veja o README (OAuth2).')
     return t
 
 
 def xoauth2(usuario, token):
     return f'user={usuario}\x01auth=Bearer {token}\x01\x01'
+
+
+RECUSA_OAUTH = 'O servidor recusou a entrada (OAuth2). Abra Ajustes ▸ Contas e clique em “Entrar de novo”.'
+
+
+def _oauth_imap(im, usuario, conta):
+    """AUTHENTICATE XOAUTH2; recusado, renova o token e tenta mais uma vez. Na recusa o servidor manda um desafio
+    com o erro (JSON): a resposta é uma linha vazia (o b'' abaixo), como pede o protocolo."""
+    for vez in (0, 1):
+        tok = token_oauth(conta)
+        try:
+            im.authenticate('XOAUTH2', lambda desafio, t=tok: b'' if desafio else xoauth2(usuario, t).encode())
+            return
+        except imaplib.IMAP4.error as e:
+            diario.erro(f"imap: XOAUTH2 recusado (tentativa {vez + 1}): {e}")
+            if vez or not esquecer_oauth(conta):
+                raise
+
+
+def _oauth_smtp(s, usuario, conta):
+    for vez in (0, 1):
+        tok = token_oauth(conta)
+        try:
+            s.auth('XOAUTH2', lambda desafio=None, t=tok: xoauth2(usuario, t) if desafio is None else '',
+                   initial_response_ok=True)
+            return
+        except smtplib.SMTPAuthenticationError as e:
+            diario.erro(f"smtp: XOAUTH2 recusado (tentativa {vez + 1}): {e.smtp_code}")
+            if vez or not esquecer_oauth(conta):
+                raise
 
 
 # ---------------------------------------------------------------- UTF-7 modificado (nomes de pastas IMAP)
@@ -247,6 +358,7 @@ def senha_de(conta, tipo='imap'):
 def conectar_imap(conta, senha=None):
     host, porta, seg = conta['imap']
     _checar_seguranca(host, seg)
+    diario.info(f"imap: conta {conta.get('id')}: conectando a {host}:{porta} ({seg}, {conta.get('auth') or 'senha'})")
     try:
         if seg == 'ssl':
             im = imaplib.IMAP4_SSL(host, int(porta), ssl_context=contexto_tls(conta), timeout=TEMPO)
@@ -255,28 +367,35 @@ def conectar_imap(conta, senha=None):
             if seg == 'starttls':
                 im.starttls(ssl_context=contexto_tls(conta))
     except ssl.SSLCertVerificationError:
+        diario.erro(f'imap: certificado inválido em {host}')
         raise ErroCorreio(f'O certificado de {host} não é válido.') from None
     except (OSError, imaplib.IMAP4.error) as e:
+        diario.erro(f'imap: sem conexão com {host}:{porta}: {type(e).__name__}: {e}')
         raise ErroCorreio(f'Não foi possível conectar a {host}:{porta} ({type(e).__name__}).') from None
     usuario = conta.get('usuario') or conta['email']
     try:
         if conta.get('auth') == 'oauth2':
-            tok = token_oauth(conta)
-            im.authenticate('XOAUTH2', lambda _: xoauth2(usuario, tok).encode())
+            _oauth_imap(im, usuario, conta)
         else:
             im.login(usuario, senha if senha is not None else senha_de(conta, 'imap'))
-    except imaplib.IMAP4.error:
+    except (imaplib.IMAP4.error, ErroCorreio) as e:
+        diario.erro(f"imap: conta {conta.get('id')}: entrada recusada: {type(e).__name__}: {e}")
         try:
             im.shutdown()
         except OSError:
             pass
-        raise ErroCorreio('O servidor recusou o nome de usuário ou a senha.') from None
+        if isinstance(e, ErroCorreio):
+            raise
+        raise ErroCorreio(RECUSA_OAUTH if conta.get('auth') == 'oauth2' else
+                          'O servidor recusou o nome de usuário ou a senha.') from None
+    diario.info(f"imap: conta {conta.get('id')}: entrou")
     return im
 
 
 def conectar_smtp(conta, senha=None):
     host, porta, seg = conta['smtp']
     _checar_seguranca(host, seg)
+    diario.info(f"smtp: conta {conta.get('id')}: conectando a {host}:{porta} ({seg}, {conta.get('auth') or 'senha'})")
     try:
         if seg == 'ssl':
             s = smtplib.SMTP_SSL(host, int(porta), context=contexto_tls(conta), timeout=TEMPO)
@@ -287,19 +406,25 @@ def conectar_smtp(conta, senha=None):
                 s.starttls(context=contexto_tls(conta))
                 s.ehlo()
     except ssl.SSLCertVerificationError:
+        diario.erro(f'smtp: certificado inválido em {host}')
         raise ErroCorreio(f'O certificado de {host} não é válido.') from None
     except (OSError, smtplib.SMTPException) as e:
+        diario.erro(f'smtp: sem conexão com {host}:{porta}: {type(e).__name__}: {e}')
         raise ErroCorreio(f'Não foi possível conectar a {host}:{porta} ({type(e).__name__}).') from None
     usuario = conta.get('usuario_smtp') or conta.get('usuario') or conta['email']
     try:
         if conta.get('auth') == 'oauth2':
-            tok = token_oauth(conta)
-            s.auth('XOAUTH2', lambda challenge=None: xoauth2(usuario, tok), initial_response_ok=True)
+            _oauth_smtp(s, usuario, conta)
         elif s.has_extn('auth'):
             s.login(usuario, senha if senha is not None else senha_de(conta, 'smtp'))
-    except smtplib.SMTPAuthenticationError:
+    except (smtplib.SMTPAuthenticationError, ErroCorreio) as e:
+        diario.erro(f"smtp: conta {conta.get('id')}: entrada recusada: {type(e).__name__}: {e}")
         s.close()
-        raise ErroCorreio('O servidor de envio recusou o nome de usuário ou a senha.') from None
+        if isinstance(e, ErroCorreio):
+            raise
+        raise ErroCorreio(RECUSA_OAUTH if conta.get('auth') == 'oauth2' else
+                          'O servidor de envio recusou o nome de usuário ou a senha.') from None
+    diario.info(f"smtp: conta {conta.get('id')}: entrou")
     return s
 
 
@@ -443,7 +568,109 @@ class Sessao:
             nome = criar
         return nome
 
-    def criar_pasta(self, nome):
+    def subpastas(self, nome):
+        """A caixa e as subpastas dela (as do cache), das mais fundas para a de cima."""
+        p = self.banco.pasta(self.cid, nome) or {}
+        d = p.get('delim') or '/'
+        r = [x['nome'] for x in self.banco.pastas(self.cid) if x['nome'] == nome or x['nome'].startswith(nome + d)]
+        return sorted(r, key=lambda n: (-n.count(d), n))
+
+    def _protegida(self, nome):
+        e = (self.banco.pasta(self.cid, nome) or {}).get('especial') or ''
+        if e or nome.upper() == 'INBOX':
+            raise ErroCorreio(f'“{nome}” é uma caixa especial da conta (Caixa de Entrada, Enviadas, Rascunhos, Lixo, '
+                              'Lixo Eletrônico ou Arquivo) e não pode ser apagada nem renomeada.')
+
+    def contar_caixas(self, nome):
+        """Para a confirmação de "Apagar Caixa de Correio…": mensagens no servidor (a caixa e as subpastas) e
+        quantas subpastas."""
+        caixas = self.subpastas(nome) or [nome]
+        im = self.abrir()
+        n = 0
+        for c in caixas:
+            try:
+                typ, d = im.status(citar(c), '(MESSAGES)')
+                m = re.search(rb'MESSAGES\s+(\d+)', (d or [b''])[0] or b'') if typ == 'OK' else None
+            except imaplib.IMAP4.error:
+                m = None
+            n += int(m.group(1)) if m else (self.banco.pasta(self.cid, c) or {}).get('total', 0)
+        return dict(mensagens=n, subpastas=len(caixas) - 1)
+
+    def apagar_pasta(self, nome):
+        """Apaga a caixa e as subpastas, das mais fundas para cima: TODAS as mensagens de cada uma (as do servidor,
+        não só as do cache) vão antes para o Lixo da conta, e só então vem o DELETE. Caixas especiais: recusa."""
+        self._protegida(nome)
+        caixas = self.subpastas(nome) or [nome]
+        for c in caixas:
+            self._protegida(c)
+        lixo = self.pasta_para('trash', criar='Trash')
+        if lixo in caixas:
+            raise ErroCorreio('O Lixo não pode ficar dentro da caixa que vai ser apagada.')
+        im = self.abrir()
+        movidas = 0
+        for c in caixas:
+            self.selecionar(c)
+            d = self._uid('SEARCH', None, 'ALL')
+            uids = (d[0] or b'').split() if d else []
+            if uids:
+                todos = b','.join(uids).decode()
+                if 'MOVE' in self.caps:
+                    self._uid('MOVE', todos, citar(lixo))
+                else:
+                    self._uid('COPY', todos, citar(lixo))
+                    self._uid('STORE', todos, '+FLAGS.SILENT', '(\\Deleted)')
+                    im.expunge()
+                movidas += len(uids)
+            # a caixa sai da seleção antes do DELETE (sem apagar nada: as mensagens já foram para o Lixo)
+            try:
+                im.close()
+            except imaplib.IMAP4.error:
+                pass
+            self.selecionada = None
+            typ, r = im.delete(citar(c))
+            if typ != 'OK':
+                raise ErroCorreio(f'O servidor não apagou a caixa “{c}”: {(r or [b""])[0]!r}'.replace("b'", "'"))
+            self.banco.apagar_pasta(self.cid, c)
+        self.listar_pastas()
+        try:
+            self._sincronizar_pasta(lixo, 'trash')
+        except ErroCorreio:
+            pass
+        return dict(movidas=movidas, caixas=len(caixas))
+
+    def renomear_pasta(self, nome, novo):
+        """RENAME (o servidor leva as subpastas junto). `novo` é só o último nome: a caixa fica na mesma mãe."""
+        self._protegida(nome)
+        p = self.banco.pasta(self.cid, nome) or {}
+        d = p.get('delim') or '/'
+        novo = novo.strip().replace(d, ' ')
+        if not novo:
+            raise ErroCorreio('Digite um nome.')
+        destino = (nome.rsplit(d, 1)[0] + d + novo) if d in nome else novo
+        if self.banco.pasta(self.cid, destino):
+            raise ErroCorreio(f'Já existe uma caixa “{novo}” aqui.')
+        im = self.abrir()
+        self.selecionada = None
+        try:
+            im.close()
+        except imaplib.IMAP4.error:
+            pass
+        typ, r = im.rename(citar(nome), citar(destino))
+        if typ != 'OK':
+            raise ErroCorreio(f'O servidor não renomeou a caixa “{nome}”.')
+        for c in self.subpastas(nome):
+            self.banco.apagar_pasta(self.cid, c)      # o cache das antigas sai; as novas sincronizam já
+        for c in [x['nome'] for x in self.listar_pastas() if x['nome'] == destino or x['nome'].startswith(destino + d)]:
+            try:
+                self._sincronizar_pasta(c, '')
+            except ErroCorreio:
+                pass
+        return destino
+
+    def criar_pasta(self, nome, pai=None):
+        if pai:
+            d = (self.banco.pasta(self.cid, pai) or {}).get('delim') or '/'
+            nome = pai + d + nome.strip().replace(d, ' ')
         im = self.abrir()
         typ, _ = im.create(citar(nome))
         if typ != 'OK':
@@ -461,14 +688,17 @@ class Sessao:
         if pastas is None:
             pastas = [p['nome'] for p in self.listar_pastas()]
             pastas.sort(key=lambda n: (self.banco.pasta(self.cid, n) or {}).get('especial') != 'inbox')
+            if avisar:
+                avisar(None)              # as caixas já aparecem na barra lateral, antes das mensagens
         novos_inbox = []
         for nome in pastas:
             p = self.banco.pasta(self.cid, nome)
             if not p:
                 continue
             try:
-                n = self._sincronizar_pasta(nome, p.get('especial') or '')
-            except ErroCorreio:
+                n = self._sincronizar_pasta(nome, p.get('especial') or '', avisar)
+            except ErroCorreio as e:
+                diario.erro(f'sincronizar: {self.cid}: pasta pulada: {e}')
                 continue
             if p.get('especial') == 'inbox' and p.get('uidvalidity'):
                 novos_inbox += n
@@ -476,7 +706,7 @@ class Sessao:
                 avisar(nome)
         return novos_inbox
 
-    def _sincronizar_pasta(self, nome, especial):
+    def _sincronizar_pasta(self, nome, especial, avisar=None):
         im = self.selecionar(nome, so_leitura=True)
         uv = im.response('UIDVALIDITY')[1]
         uv = int(uv[-1]) if uv and uv[-1] else 0
@@ -506,6 +736,9 @@ class Sessao:
                 ident = self.banco.gravar_cabecalho(self.cid, nome, f['uid'], cab, f['flags'] or '', f['tamanho'])
                 ids_novos.append((ident, f['uid'], f['tamanho'], f['flags'] or ''))
             self.banco.commit()
+            if avisar:
+                self.banco.contar(self.cid, nome)
+                avisar(nome)              # a lista mostra o que já chegou (a primeira vez pode ser longa)
         # corpos pequenos e recentes (a prévia)
         pequenos = [x for x in reversed(ids_novos) if x[2] <= PREVIA_MAX][:PREVIA_N]
         if pequenos:
@@ -520,6 +753,48 @@ class Sessao:
         return [x[0] for x in ids_novos if '\\Seen' not in x[3]]
 
     # ---------- corpo e anexos
+    def preencher_previas(self, ids):
+        """Prévia das mensagens que aparecem na lista sem prévia (o app pede só as visíveis, até 40 por vez): do
+        corpo já guardado, se houver; senão, dos primeiros 64 KB da mensagem (BODY.PEEK[]<0.65536>, não marca
+        como lida). Mensagem inteira nesses 64 KB: o corpo fica guardado também. Devolve quantas mudaram."""
+        por_pasta, feitas = {}, 0
+        for i in list(ids)[:40]:
+            m = self.banco.msg(i)
+            if not m or m['previa'] or m['conta'] != self.cid:
+                continue
+            c = self.banco.corpo(i) if m['tem_corpo'] else None
+            if c:
+                t = c.get('texto') or ''
+                p = mime.previa(mime.html_para_texto(c['html']) if (c.get('html') and not t.strip()) else t)
+                if p:
+                    self.banco.gravar_previa(i, p)
+                    feitas += 1
+                continue
+            por_pasta.setdefault(m['pasta'], {})[m['uid']] = m
+        for pasta, uids in por_pasta.items():
+            try:
+                self.selecionar(pasta, so_leitura=True)
+                r = ler_fetch(self._uid('FETCH', conjunto(uids), f'(UID BODY.PEEK[]<0.{PARCIAL}>)'))
+            except ErroCorreio as e:
+                diario.erro(f'previas: {self.cid}: {pasta}: {e}')
+                continue
+            for f in r:
+                m = uids.get(f['uid'])
+                if not m or not f['corpo']:
+                    continue
+                try:
+                    lido = mime.ler(f['corpo'])
+                except Exception:
+                    diario.erro(f'previas: {self.cid}: mensagem {m["id"]} ilegível', exc=True)
+                    continue
+                if m['tamanho'] and len(f['corpo']) >= m['tamanho']:
+                    self.banco.gravar_corpo(m['id'], lido, f['corpo'])
+                else:
+                    self.banco.gravar_previa(m['id'], lido.get('previa', ''))
+                feitas += 1 if lido.get('previa') else 0
+        self.banco.commit()
+        return feitas
+
     def baixar_corpo(self, ident, forcar=False):
         m = self.banco.msg(ident)
         if not m:
@@ -735,6 +1010,8 @@ class Idle(threading.Thread):
                 return l
             if l.startswith(b'* CAPABILITY'):
                 self.caps = set(l.upper().split()[2:])
+            elif l.startswith(b'+') and segredo:
+                self.sock.sendall(b'\r\n')     # XOAUTH2 recusado: o desafio traz o erro; responde vazio
 
     @staticmethod
     def _str(s):
@@ -760,7 +1037,11 @@ class Idle(threading.Thread):
         if self.conta.get('auth') == 'oauth2':
             import base64
             t = base64.b64encode(xoauth2(usuario, token_oauth(self.conta)).encode())
-            self._cmd(b'AUTHENTICATE XOAUTH2 ' + t, segredo=True)
+            try:
+                self._cmd(b'AUTHENTICATE XOAUTH2 ' + t, segredo=True)
+            except ErroCorreio:
+                esquecer_oauth(self.conta)       # na próxima volta, um token renovado
+                raise
         else:
             senha = senha_de(self.conta, 'imap')
             u, p = self._str(usuario), self._str(senha)
@@ -783,11 +1064,12 @@ class Idle(threading.Thread):
                 while not self.parar_ev.is_set():
                     if self._idle_uma_vez():
                         self.mudou()
-            except ErroCorreio:
+            except ErroCorreio as e:
+                diario.erro(f"idle: {self.conta['id']}: {e}")
                 if self.sem_idle:
                     break
-            except (OSError, EOFError, ssl.SSLError):
-                pass
+            except (OSError, EOFError, ssl.SSLError) as e:
+                diario.info(f"idle: {self.conta['id']}: reconectando ({type(e).__name__})")
             finally:
                 self.ativo = False
                 try:
@@ -846,19 +1128,28 @@ class Trabalhador(threading.Thread):
         self.fila = queue.Queue()
         self.sessao = None
         self.ocupado = False
+        self.parando = False
 
     def pedir(self, nome, *args, token=None, **kw):
         self.fila.put((nome, args, kw, token))
 
     def parar(self):
+        self.parando = True
         self.fila.put(None)
+        # uma leitura de rede em curso (FETCH de 200 cabeçalhos) acaba na hora
+        sock = getattr(getattr(self.sessao, 'im', None), 'sock', None)
+        if sock is not None and self.ocupado:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
     def run(self):
         banco = Banco(self.caminho_banco)
         self.sessao = Sessao(self.conta, banco)
         while True:
             t = self.fila.get()
-            if t is None:
+            if t is None or self.parando:
                 break
             nome, args, kw, token = t
             self.ocupado = True
@@ -868,6 +1159,8 @@ class Trabalhador(threading.Thread):
                     res = self._enviar(*args, **kw)
                 else:
                     res = getattr(self.sessao, nome)(*args, **kw)
+            except Interrompido:
+                break
             except ErroCorreio as e:
                 erro = str(e)
                 self.sessao.selecionada = None
@@ -876,13 +1169,21 @@ class Trabalhador(threading.Thread):
                 self.sessao.im = None
             except Exception as e:
                 traceback.print_exc()
+                diario.erro(f'trabalhador: {nome}: erro interno', exc=True)
                 erro = f'Erro interno ({type(e).__name__}).'
             self.ocupado = False
+            if self.parando:
+                break
+            if erro:
+                diario.erro(f"trabalhador: {self.conta['id']}: {nome}: {erro}")
             try:
                 self.retorno(self.conta['id'], nome, args, res, erro, token)
             except Exception:
                 traceback.print_exc()
-        self.sessao.fechar()
+        try:
+            self.sessao.fechar()
+        except Exception:
+            pass
         banco.fechar()
 
     def _enviar(self, msg):

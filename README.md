@@ -2,7 +2,7 @@
 
 # Pomar Correio
 
-O Mail do macOS: contas IMAP (iCloud, Gmail, Yahoo e outras), conversas, VIPs, bandeiras e conteúdo remoto bloqueado.
+O Mail do macOS: contas IMAP (iCloud, Gmail, Outlook.com, Yahoo e outras), conversas, VIPs, bandeiras e conteúdo remoto bloqueado.
 
 Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jeito do Mac a qualquer computador com Ubuntu 24.04, principalmente aos Macs antigos. O desenvolvimento acontece no `pomar-os`; este repositório é uma cópia sincronizada a cada versão, para quem quer estudar ou reaproveitar só este programa.
 
@@ -16,7 +16,12 @@ Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jei
 - Nova Mensagem com Cc, Cco, texto formatado ou simples, anexos por arrastar, assinatura e Enviar Depois
 - Chega na hora (IMAP IDLE), com notificação e o número de não lidas na Dock
 - Busca com sugestões (De:, Assunto:), Caixas Inteligentes, Categorias e Lembrar-me
-- Senhas só no chaveiro do sistema; Gmail, iCloud e Yahoo por senha de app
+- Outlook, Hotmail e Live com “Entrar com a Microsoft”: a entrada é no navegador (OAuth2 com PKCE) e o Correio nunca vê a sua senha
+- Gmail com “Entrar com o Google” quando o computador tem um cliente OAuth do Google configurado; sem ele, por senha de app
+- Caixas em árvore na barra lateral, como no Mail: subpastas dentro da mãe; Nova Caixa, Renomear e Apagar Caixa de Correio (as mensagens vão para o Lixo)
+- Prévias de duas linhas também nas mensagens que ainda não foram baixadas; conta nova aparece na hora, sem reiniciar
+- Erros de entrada visíveis, em vermelho, e um diário sem senhas nem tokens em ~/.local/state/pomar/correio.log
+- Senhas e tokens só no chaveiro do sistema; iCloud e Yahoo por senha de app
 
 ## Atalhos
 
@@ -36,6 +41,22 @@ Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jei
 | ⌘1…⌘5 | favoritos |
 | ⇧⌘D | enviar |
 | ⌥⌘U | fonte original |
+
+## Gmail: “Entrar com o Google” ou senha de app
+
+O Google só conclui a entrada pelo navegador com o segredo do app (`client_secret`) de um cliente OAuth do Google, e esse segredo não vai no código público. Por isso, numa instalação comum, o Correio não mostra “Entrar com o Google”: avisa em uma linha e oferece a **senha de app** (Conta Google ▸ Segurança ▸ Verificação em duas etapas ▸ Senhas de app), que entra pelo IMAP e pelo SMTP do Gmail.
+
+Para ter o botão, crie o seu próprio cliente OAuth no Google Cloud e coloque-o no computador:
+
+1. Google Cloud ▸ APIs e serviços ▸ Tela de consentimento OAuth: tipo Externo, com o escopo `https://mail.google.com/` (enquanto o app estiver “Em teste”, cadastre as contas que vão usar).
+2. Credenciais ▸ Criar credenciais ▸ ID do cliente OAuth ▸ tipo **App para computador**.
+3. Ponha o ID e o segredo em `/usr/local/share/pomar/correio/oauth.json` (para todos os usuários) ou em `~/.config/macbook-correio/oauth.json` (só para você):
+
+```json
+{"google": {"client_id": "…apps.googleusercontent.com", "client_secret": "…"}}
+```
+
+Abra o Adicionar Conta de novo: “Entrar com o Google” aparece. Reinstalar o Correio não mexe no seu cliente: com um `client_secret` já instalado, o instalador mantém o par (ID e segredo) do computador.
 
 ## Usar
 

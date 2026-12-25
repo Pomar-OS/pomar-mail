@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Correio: o app Mail do macOS (Sequoia) para o Pomar OS. Contas IMAP/SMTP (iCloud, Google, Outlook.com, Yahoo! e
-Outra Conta de Mail…), senhas só no chaveiro do sistema (Secret Service / KWallet).
+Outra Conta de Mail…), senhas só no chaveiro do sistema (Secret Service / KWallet). Outlook.com e Google entram
+pelo navegador (OAuth2 com PKCE, oauth.py): só o refresh token vai para o chaveiro.
 
 - Barra lateral: Favoritos (Caixa de Entrada unificada com cada conta embaixo, VIPs, Sinalizadas, Rascunhos,
   Enviadas, Lembrar-me, Enviar Depois), Caixas Inteligentes e as caixas de cada conta, com as não lidas.
@@ -25,14 +26,20 @@ import time
 import traceback
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
-for _p in (AQUI, '/usr/local/share/pomar/correio', os.path.join(AQUI, '..', 'comum')):
-    if _p not in sys.path:
-        sys.path.insert(0, _p)
+# os módulos ao lado deste arquivo vêm primeiro (rodando do repositório, não pega os instalados por engano)
+for _p in reversed((AQUI, '/usr/local/share/pomar/correio', os.path.join(AQUI, '..', 'comum'))):
+    if _p in sys.path:
+        sys.path.remove(_p)
+    sys.path.insert(0, _p)
 
 try:
     import marca
 except ImportError:
     marca = None
+try:
+    import som                        # comum/som.py: sons do sistema (Ajustes ▸ Som)
+except ImportError:
+    som = None
 try:
     import macmenu
 except ImportError:
@@ -59,8 +66,9 @@ import chaveiro            # noqa: E402
 import compor as C         # noqa: E402
 import mime                # noqa: E402
 import motor               # noqa: E402
+import oauth               # noqa: E402
 from banco import Banco, dir_dados, flags_set   # noqa: E402
-from leitor import Leitor, data_lista, trocar_conteudo           # noqa: E402
+from leitor import Fundo, Leitor, data_lista, trocar_conteudo    # noqa: E402
 from visual import (AZUL, APARENCIA, CATEGORIAS, CFG_DIR, Botao, cores, css, fonte, glifo, paleta,  # noqa: E402
                     simbolo, tema_escuro)
 
@@ -95,19 +103,24 @@ class Controle(QObject):
     retorno = pyqtSignal(str, str, object, object, object, object)
     mudou = pyqtSignal(str)                 # conta (ou '') — a lista precisa ser refeita
     estado = pyqtSignal(str)
+    progresso = pyqtSignal(str)             # da linha do trabalhador: chegaram caixas/mensagens (sincronização longa)
 
     def __init__(self, banco=None, cfg_arq=None, rede=True):
         super().__init__()
         self.cfg_arq = cfg_arq or CONFIG
         self.cfg = self._ler_cfg()
+        oauth.instalar()                    # tokens OAuth2 (Microsoft, Google) para o motor, renovados sozinhos
         self.banco = banco or Banco()
         self.rede = rede
         self.trabalhadores, self.idles = {}, {}
+        self.previas = {}                   # um trabalhador leve por conta só para as prévias (não espera a sincronização)
         self.pendentes, self.n = {}, 0
         self.notificadas = {}
         self.janela = None
         self.ultima = {}
         self.retorno.connect(self._chegou)
+        self.progresso.connect(self._progresso)
+        self._progresso_t = {}
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sincronizar_tudo)
         self.timer_agenda = QTimer(self, interval=30000)
@@ -179,14 +192,16 @@ class Controle(QObject):
         return None
 
     def remover_conta(self, cid):
-        t = self.trabalhadores.pop(cid, None)
-        if t:
-            t.parar()
+        for d in (self.trabalhadores, self.previas):
+            t = d.pop(cid, None)
+            if t:
+                t.parar()
         i = self.idles.pop(cid, None)
         if i:
             i.parar()
+        oauth.esquecer(cid)
         try:
-            chaveiro.apagar(cid)
+            chaveiro.apagar(cid)            # senha e refresh token
         except chaveiro.SemChaveiro:
             pass
         self.cfg['contas'] = [c for c in self.contas() if c['id'] != cid]
@@ -212,13 +227,43 @@ class Controle(QObject):
             self.sincronizar_tudo()
 
     def parar(self):
+        """Fechando o app: os trabalhadores largam o que estão fazendo e a janela espera (até 3 s) que saiam, para
+        nenhuma linha de execução falar com objetos do Qt que já foram apagados (era uma queda no ⌘Q durante a
+        primeira sincronização de uma caixa grande)."""
+        self._parado = True
         for i in self.idles.values():
             i.parar()
-        for t in self.trabalhadores.values():
+        ts = list(self.trabalhadores.values()) + list(self.previas.values())
+        for t in ts:
             t.parar()
+        fim = time.time() + 3
+        for t in ts:
+            t.join(max(0.0, fim - time.time()))
+
+    def _avisar(self, cid):
+        """Progresso da sincronização (chamado na linha do trabalhador)."""
+        if getattr(self, '_parado', False):
+            raise motor.Interrompido()
+        try:
+            self.progresso.emit(cid)
+        except RuntimeError:          # o Controle do Qt já foi apagado
+            raise motor.Interrompido()
 
     # ---------- pedidos
     def pedir(self, cid, nome, *args, ao_fim=None, **kw):
+        if nome == 'preencher_previas':     # conexão própria: a primeira sincronização pode levar minutos
+            c = self.conta(cid)
+            if not c:
+                return
+            t = self.previas.get(cid)
+            if not t:
+                t = self.previas[cid] = motor.Trabalhador(c, self.banco.caminho, self.retorno.emit)
+                t.start()
+            self.n += 1
+            if ao_fim:
+                self.pendentes[self.n] = ao_fim
+            t.pedir(nome, *args, token=self.n, **kw)
+            return self.n
         t = self.trabalhadores.get(cid)
         if not t:
             c = self.conta(cid)
@@ -243,8 +288,12 @@ class Controle(QObject):
             else:
                 self.estado.emit('')
                 self._novas(cid, res or [])
+            self._som_sincronizou(cid, bool(res) and not erro)
+        elif nome == 'enviar' and not erro and som is not None:
+            som.tocar('message-sent-email')            # o "swoosh" do Mail
         if nome in ('sincronizar', 'marcar', 'mover', 'apagar', 'apagar_de_vez', 'arquivar', 'spam',
-                    'salvar_rascunho', 'enviar', 'baixar_corpo', 'sincronizar_pastas'):
+                    'salvar_rascunho', 'enviar', 'baixar_corpo', 'sincronizar_pastas', 'criar_pasta',
+                    'apagar_pasta', 'renomear_pasta'):
             self.mudou.emit(cid)
             self.atualizar_dock()
         if erro and nome not in ('sincronizar',) and not f:
@@ -257,11 +306,38 @@ class Controle(QObject):
 
     def sincronizar(self, cid, pastas=None):
         self.estado.emit('Verificando mensagens…')
-        self.pedir(cid, 'sincronizar', pastas)
+        self.pedir(cid, 'sincronizar', pastas, avisar=lambda _nome, cid=cid: self._avisar(cid))
+
+    def _progresso(self, cid):
+        """Conta nova ou primeira sincronização: a barra lateral e a lista aparecem enquanto as mensagens chegam
+        (no máximo uma vez por segundo), sem esperar a volta inteira nem reiniciar o app."""
+        agora = time.time()
+        if agora - self._progresso_t.get(cid, 0) >= 1.0:
+            self._progresso_t[cid] = agora
+            self.mudou.emit(cid)
 
     def sincronizar_tudo(self):
         for c in self.contas():
             self.sincronizar(c['id'])
+
+    def obter_manual(self):
+        """Obter Mensagens (⇧⌘N): como no Mail, sem nada novo toca o som de "nenhuma mensagem"."""
+        self._manual = {c['id'] for c in self.contas()}
+        self._manual_novas = False
+        self.sincronizar_tudo()
+
+    def _som_sincronizou(self, cid, novas):
+        if som is None:
+            return
+        if novas and time.time() - getattr(self, '_som_t', 0) > 3:      # várias contas de uma vez: um som só
+            self._som_t = time.time()
+            som.tocar('message-new-email', notificacao=True)
+        manual = getattr(self, '_manual', set())
+        if cid in manual:
+            manual.discard(cid)
+            self._manual_novas = self._manual_novas or novas
+            if not manual and not self._manual_novas:
+                som.tocar('mail-no-new')
 
     def idle_mudou(self, cid):
         """Chamado na linha do IDLE: pede a sincronização só da Caixa de Entrada."""
@@ -463,6 +539,7 @@ class Lateral(QTreeWidget):
         self.setHeaderHidden(True)
         self.setIndentation(14)
         self.setRootIsDecorated(False)
+        self.setItemsExpandable(True)
         self.setFrameShape(QFrame.NoFrame)
         self.setItemDelegate(DelegadoLateral(self))
         self.setAcceptDrops(True)
@@ -470,6 +547,28 @@ class Lateral(QTreeWidget):
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.setExpandsOnDoubleClick(True)
         self.setAnimated(False)
+
+    def drawBranches(self, p, rect, idx):
+        """O triângulo do Mail (▸ fechada, ▾ aberta) só nas caixas com subpastas; nada de linhas da árvore."""
+        if idx.data(Qt.UserRole + 1) == 'secao' or not self.model().hasChildren(idx):
+            return
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing)
+        lado = 7.0
+        cx = rect.right() - self.indentation() / 2.0 + 1
+        cy = rect.center().y() + 0.5
+        path = QPainterPath()
+        if self.isExpanded(idx):
+            path.moveTo(cx - lado / 2, cy - lado / 4)
+            path.lineTo(cx + lado / 2, cy - lado / 4)
+            path.lineTo(cx, cy + lado / 3)
+        else:
+            path.moveTo(cx - lado / 4, cy - lado / 2)
+            path.lineTo(cx + lado / 3, cy)
+            path.lineTo(cx - lado / 4, cy + lado / 2)
+        path.closeSubpath()
+        p.fillPath(path, cores()['sub'])
+        p.restore()
 
     def dragEnterEvent(self, e):
         e.acceptProposedAction() if e.mimeData().hasFormat('application/x-pomar-correio') else e.ignore()
@@ -819,6 +918,11 @@ class Janela(QMainWindow):
         ctl.estado.connect(self._estado)
         self.recarga = QTimer(self, singleShot=True, interval=120)
         self.recarga.timeout.connect(self.recarregar)
+        # prévias que faltam: só das linhas visíveis, pedidas um pouco depois de parar de rolar
+        self._previas_pedidas = set()
+        self.timer_previas = QTimer(self, singleShot=True, interval=300)
+        self.timer_previas.timeout.connect(self._pedir_previas)
+        self.lista.verticalScrollBar().valueChanged.connect(lambda *_: self.timer_previas.start())
         self.relogio = QTimer(self, interval=30000)
         self.relogio.timeout.connect(self._estado_atualizado)
         self.relogio.start()
@@ -853,6 +957,8 @@ class Janela(QMainWindow):
         topo.addWidget(self.b_lateral)
         vl.addLayout(topo)
         self.arvore = Lateral()
+        self.arvore.itemExpanded.connect(lambda it: self._lateral_expandiu(it, True))
+        self.arvore.itemCollapsed.connect(lambda it: self._lateral_expandiu(it, False))
         self.arvore.setObjectName('arvore')
         self.arvore.currentItemChanged.connect(self._caixa_mudou)
         self.arvore.soltou.connect(lambda ids, dest: self.mover(ids, dest[2], dest[1]))
@@ -935,7 +1041,7 @@ class Janela(QMainWindow):
         hb = QHBoxLayout(self.barra)
         hb.setContentsMargins(10, 6, 12, 6)
         hb.setSpacing(0)
-        self.b_obter = Botao('envelope', 'Obter Mensagens (⇧⌘N)', self.ctl.sincronizar_tudo)
+        self.b_obter = Botao('envelope', 'Obter Mensagens (⇧⌘N)', self.ctl.obter_manual)
         self.b_nova = Botao('compor', 'Nova Mensagem (⌘N)', lambda: self.ctl.nova_mensagem())
         hb.addWidget(self.b_obter)
         hb.addWidget(self.b_nova)
@@ -1039,10 +1145,13 @@ class Janela(QMainWindow):
         m.addSeparator()
         acao(m, 'Mostrar/Ocultar Barra Lateral', 'Ctrl+Meta+S', self.alternar_lateral)
         m = b.addMenu('Caixa de Correio')
-        acao(m, 'Obter Todas as Mensagens', 'Ctrl+Shift+N', self.ctl.sincronizar_tudo)
+        acao(m, 'Obter Todas as Mensagens', 'Ctrl+Shift+N', self.ctl.obter_manual)
         m.addSeparator()
         acao(m, 'Nova Caixa de Correio…', None, self.nova_caixa)
         acao(m, 'Nova Caixa Inteligente…', None, self.nova_inteligente)
+        self.a_renomear_caixa = acao(m, 'Renomear Caixa de Correio…', None, lambda: self.renomear_caixa())
+        self.a_apagar_caixa = acao(m, 'Apagar Caixa de Correio…', None, lambda: self.apagar_caixa())
+        m.aboutToShow.connect(self._caixa_menu)
         m.addSeparator()
         acao(m, 'Apagar Itens Apagados', None, self.esvaziar_lixo)
         acao(m, 'Apagar Lixo Eletrônico', 'Ctrl+Alt+J', self.esvaziar_spam)
@@ -1181,6 +1290,35 @@ class Janela(QMainWindow):
         it.setData(0, Qt.UserRole + 3, icone)
         return it
 
+    def _encher_arvore(self, pai, cid, nos, abertas):
+        """As caixas de uma conta em árvore (motor.arvore_pastas): subpastas dentro da mãe, com o triângulo;
+        aberta/fechada lembrada por conta (cfg lateral_abertas). Um grupo (pai que não é caixa) não é selecionável."""
+        for n in nos:
+            p = n['pasta']
+            e = (p or {}).get('especial') or ''
+            rot = NOMES_ESPECIAIS.get(e) or n['rotulo']
+            if p:
+                it = self._item(pai, rot, ('pasta', cid, p['nome']), ICONES.get(e, 'pasta'),
+                                p.get('nao_lidas', 0) if e not in ('sent', 'drafts', 'trash', 'all') else 0)
+            else:
+                it = QTreeWidgetItem(pai, [rot])
+                it.setData(0, Qt.UserRole + 1, 'grupo')
+                it.setData(0, Qt.UserRole + 3, 'pasta')
+                it.setFlags(Qt.ItemIsEnabled)
+            it.setData(0, Qt.UserRole + 4, f"{cid}\x00{n['caminho']}")
+            if n['filhos']:
+                self._encher_arvore(it, cid, n['filhos'], abertas)
+                it.setExpanded(f"{cid}\x00{n['caminho']}" in abertas)
+
+    def _lateral_expandiu(self, it, aberta):
+        k = it.data(0, Qt.UserRole + 4)
+        if not k or self.arvore.signalsBlocked():
+            return
+        abertas = set(self.ctl.cfg.get('lateral_abertas', []))
+        (abertas.add if aberta else abertas.discard)(k)
+        self.ctl.cfg['lateral_abertas'] = sorted(abertas)
+        self.ctl.gravar_cfg()
+
     def _secao(self, texto):
         it = QTreeWidgetItem(self.arvore, [texto])
         it.setData(0, Qt.UserRole + 1, 'secao')
@@ -1223,19 +1361,11 @@ class Janela(QMainWindow):
             for cx in intel:
                 self._item(si, cx['nome'], ('intel', cx['id']), 'inteligente')
             si.setExpanded(True)
+        abertas = set(self.ctl.cfg.get('lateral_abertas', []))
         for c in contas:
             sc = self._secao(c.get('descricao') or c['email'])
-            pastas = b.pastas(c['id'])
-
-            def chave(p):
-                e = p.get('especial') or ''
-                return (ORDEM_ESPECIAL.index(e) if e in ORDEM_ESPECIAL else 99, p['nome'].lower())
-            for p in sorted(pastas, key=chave):
-                e = p.get('especial') or ''
-                rot = NOMES_ESPECIAIS.get(e) or p['nome'].split(p.get('delim') or '/')[-1]
-                self._item(sc, rot, ('pasta', c['id'], p['nome']), ICONES.get(e, 'pasta'),
-                           p.get('nao_lidas', 0) if e not in ('sent', 'drafts', 'trash', 'all') else 0)
             sc.setExpanded(True)
+            self._encher_arvore(sc, c['id'], motor.arvore_pastas(b.pastas(c['id'])), abertas)
         self.arvore.blockSignals(False)
         self._lat = self._assinatura_lateral()
         self._selecionar_lateral(atual)
@@ -1274,6 +1404,12 @@ class Janela(QMainWindow):
             if e == 'junk':
                 m.addAction('Apagar Lixo Eletrônico', self.esvaziar_spam)
             m.addAction('Marcar Todas como Lidas', lambda: self.marcar_todas_lidas(ch))
+            m.addSeparator()
+            m.addAction('Nova Caixa de Correio…', lambda: self.nova_caixa(ch[1], ch[2]))
+            a_r = m.addAction('Renomear Caixa de Correio…', lambda: self.renomear_caixa(ch))
+            a_a = m.addAction('Apagar Caixa de Correio…', lambda: self.apagar_caixa(ch))
+            for a in (a_r, a_a):
+                a.setEnabled(self._caixa_comum(ch))
         elif ch[0] == 'intel':
             m.addAction('Editar Caixa Inteligente…', lambda: self.nova_inteligente(ch[1]))
             m.addAction('Apagar Caixa Inteligente', lambda: self.apagar_inteligente(ch[1]))
@@ -1411,9 +1547,33 @@ class Janela(QMainWindow):
         elif self.leitor.msgs:
             self.leitor.recarregar()
         self._atualizar_contagens()
+        self.timer_previas.start()
 
     def _agendar_recarga(self):
         self.recarga.start()
+
+    def _pedir_previas(self):
+        """As linhas visíveis (e as próximas 15) sem prévia: o trabalhador da conta busca o começo de cada uma
+        (até 40 por pedido) e a lista é refeita quando chegam. Cada mensagem é pedida uma vez por sessão."""
+        n = self.lista.count()
+        if not n:
+            return
+        vp = self.lista.viewport().rect()
+        topo = self.lista.indexAt(vp.topLeft()).row()
+        base = self.lista.indexAt(vp.bottomLeft()).row()
+        topo = max(topo, 0)
+        base = n - 1 if base < 0 else base
+        por_conta = {}
+        for i in range(topo, min(n, base + 16)):
+            g = self.lista.item(i).data(Qt.UserRole)
+            m = (g or {}).get('msg') or {}
+            if m and not m.get('previa') and m['id'] not in self._previas_pedidas:
+                self._previas_pedidas.add(m['id'])
+                por_conta.setdefault(m['conta'], []).append(m['id'])
+        for cid, ids in por_conta.items():
+            for k in range(0, len(ids), 40):
+                self.ctl.pedir(cid, 'preencher_previas', ids[k:k + 40],
+                               ao_fim=lambda r, e: r and self._agendar_recarga())
 
     def _atualizar_contagens(self):
         b = self.ctl.banco
@@ -1497,8 +1657,7 @@ class Janela(QMainWindow):
         a = m['agendada']
         lido = mime.ler(a['bruto'])
         from datetime import datetime
-        w = QWidget()
-        w.setObjectName('leitor')
+        w = Fundo()
         v = QVBoxLayout(w)
         v.setContentsMargins(24, 20, 24, 20)
         t = QLabel(f"<b>{lido['assunto'] or '(Sem Assunto)'}</b><br>Para: {a['para']}<br>"
@@ -1612,14 +1771,26 @@ class Janela(QMainWindow):
             self.ctl.pedir(cid, 'mover', ids, pasta)
 
     def _encher_mover(self, menu):
+        """Mover para: a mesma árvore da barra lateral (subpastas em submenus)."""
         menu.clear()
         g = self.selecionados()
         if not g:
             return
         cid = g[0]['msg']['conta']
-        for p in self.ctl.banco.pastas(cid):
-            rot = NOMES_ESPECIAIS.get(p.get('especial') or '') or p['nome']
-            menu.addAction(rot, lambda n=p['nome']: self.mover(self.ids_selecionados(), n, cid))
+
+        def encher(m, nos):
+            for n in nos:
+                p = n['pasta']
+                rot = NOMES_ESPECIAIS.get((p or {}).get('especial') or '') or n['rotulo']
+                if n['filhos']:
+                    sm = m.addMenu(rot)
+                    if p:
+                        sm.addAction(rot, lambda x=p['nome']: self.mover(self.ids_selecionados(), x, cid))
+                        sm.addSeparator()
+                    encher(sm, n['filhos'])
+                elif p:
+                    m.addAction(rot, lambda x=p['nome']: self.mover(self.ids_selecionados(), x, cid))
+        encher(menu, motor.arvore_pastas(self.ctl.banco.pastas(cid)))
 
     def _flags(self, ids, mais=(), menos=()):
         for i in ids:
@@ -1788,13 +1959,100 @@ class Janela(QMainWindow):
         self.lateral.setVisible(not self.lateral.isVisible())
         self.ctl.cfg['mostrar_lateral'] = self.lateral.isVisible()
 
-    def nova_caixa(self):
-        cid = self.conta_atual() or (self.ctl.contas()[0]['id'] if self.ctl.contas() else None)
+    # ---------- caixas de correio (pastas do servidor)
+    def _caixa_comum(self, ch=None):
+        """Uma caixa do servidor que pode ser renomeada ou apagada (não as especiais: Entrada, Enviadas...)."""
+        ch = tuple(ch or self.caixa or ())
+        if len(ch) != 3 or ch[0] != 'pasta':
+            return False
+        p = self.ctl.banco.pasta(ch[1], ch[2])
+        return bool(p) and not p.get('especial') and ch[2].upper() != 'INBOX'
+
+    def _caixa_menu(self):
+        ok = self._caixa_comum()
+        self.a_renomear_caixa.setEnabled(ok)
+        self.a_apagar_caixa.setEnabled(ok)
+
+    def _rotulo_caixa(self, cid, nome):
+        p = self.ctl.banco.pasta(cid, nome) or {}
+        return NOMES_ESPECIAIS.get(p.get('especial') or '') or nome.split(p.get('delim') or '/')[-1]
+
+    def _recusar_especial(self, ch):
+        QMessageBox.information(self, 'Caixa especial',
+                                f'“{self._rotulo_caixa(ch[1], ch[2])}” é uma caixa especial da conta e não pode ser '
+                                'apagada nem renomeada.\n\nCaixa de Entrada, Rascunhos, Enviadas, Lixo Eletrônico, Lixo '
+                                'e Arquivo ficam sempre.')
+
+    def nova_caixa(self, cid=None, pai=None):
+        """Nova Caixa de Correio…: nome e onde fica (no topo da conta ou dentro de outra caixa)."""
+        cid = cid or self.conta_atual() or (self.ctl.contas()[0]['id'] if self.ctl.contas() else None)
         if not cid:
             return
-        nome, ok = QInputDialog.getText(self, 'Nova Caixa de Correio', 'Nome:')
-        if ok and nome.strip():
-            self.ctl.pedir(cid, 'criar_pasta', nome.strip(), ao_fim=lambda *_: self.encher_lateral())
+        d = A.NovaCaixa(self, self.ctl, cid, pai, NOMES_ESPECIAIS)
+        if d.exec_() and d.nome():
+            cid, pai, nome = d.conta(), d.pai(), d.nome()
+            self.ctl.pedir(cid, 'criar_pasta', nome, pai, ao_fim=lambda r, e: self._caixa_pronta(cid, r, e))
+            return d
+
+    def _caixa_pronta(self, cid, nome, erro):
+        if erro:
+            QMessageBox.warning(self, 'Caixa de Correio', erro)
+        self.encher_lateral()
+        if nome and not erro:
+            self.escolher(('pasta', cid, nome))
+
+    def renomear_caixa(self, ch=None):
+        ch = tuple(ch or self.caixa or ())
+        if len(ch) != 3 or ch[0] != 'pasta':
+            return
+        if not self._caixa_comum(ch):
+            return self._recusar_especial(ch)
+        atual = self._rotulo_caixa(ch[1], ch[2])
+        novo, ok = QInputDialog.getText(self, 'Renomear Caixa de Correio', f'Novo nome para “{atual}”:', text=atual)
+        if ok and novo.strip() and novo.strip() != atual:
+            self.ctl.pedir(ch[1], 'renomear_pasta', ch[2], novo.strip(),
+                           ao_fim=lambda r, e: self._caixa_pronta(ch[1], r, e))
+
+    def apagar_caixa(self, ch=None):
+        """Apagar Caixa de Correio…: conta no servidor quantas mensagens e subpastas há e pede confirmação; as
+        mensagens vão para o Lixo e só então a caixa é apagada no servidor."""
+        ch = tuple(ch or self.caixa or ())
+        if len(ch) != 3 or ch[0] != 'pasta':
+            return
+        if not self._caixa_comum(ch):
+            return self._recusar_especial(ch)
+        self.ctl.pedir(ch[1], 'contar_caixas', ch[2], ao_fim=lambda r, e: self._confirmar_apagar(ch, r, e))
+
+    def _confirmar_apagar(self, ch, r, erro):
+        if erro:
+            return QMessageBox.warning(self, 'Apagar Caixa de Correio', erro)
+        n, k = r['mensagens'], r['subpastas']
+        nome = self._rotulo_caixa(ch[1], ch[2])
+        txt_n = 'nenhuma mensagem' if not n else ('1 mensagem' if n == 1 else f'{n} mensagens')
+        txt_k = '' if not k else (' e 1 subpasta' if k == 1 else f' e {k} subpastas')
+        b = QMessageBox(QMessageBox.Warning, 'Apagar Caixa de Correio',
+                        f'Tem certeza de que deseja apagar a caixa de correio “{nome}”?', parent=self)
+        b.setInformativeText(f'Ela tem {txt_n}{txt_k}. ' + ('As mensagens vão para o Lixo da conta e ' if n else '')
+                             + ('a caixa e as subpastas são apagadas no servidor.' if k else
+                                'a caixa é apagada no servidor.'))
+        b.setObjectName('confirmar_apagar_caixa')
+        apagar = b.addButton('Apagar', QMessageBox.DestructiveRole)
+        b.addButton('Cancelar', QMessageBox.RejectRole)
+        b.setDefaultButton(b.buttons()[-1])
+        b.exec_()
+        if b.clickedButton() is not apagar:
+            return
+        d = (self.ctl.banco.pasta(ch[1], ch[2]) or {}).get('delim') or '/'
+        cx = tuple(self.caixa or ())
+        if len(cx) == 3 and cx[0] == 'pasta' and cx[1] == ch[1] and (cx[2] == ch[2] or cx[2].startswith(ch[2] + d)):
+            self.escolher(('fav', 'inbox'))
+
+        def pronto(res, e):
+            if e:
+                QMessageBox.warning(self, 'Apagar Caixa de Correio', e)
+            self.encher_lateral()
+            self.recarregar()
+        self.ctl.pedir(ch[1], 'apagar_pasta', ch[2], ao_fim=pronto)
 
     def nova_inteligente(self, ident=None):
         lst = self.ctl.cfg.setdefault('inteligentes', [])

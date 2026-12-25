@@ -162,6 +162,10 @@ class Banco:
                              (lido.get('texto_busca') or '')[:200000]))
         self.db.commit()
 
+    def gravar_previa(self, ident, previa):
+        """Só a prévia (de um pedaço da mensagem; o corpo inteiro vem ao abrir)."""
+        self.db.execute('UPDATE msgs SET previa=? WHERE id=?', (previa or '', ident))
+
     def corpo(self, ident):
         r = self.db.execute('SELECT * FROM corpos WHERE id=?', (ident,)).fetchone()
         if not r:

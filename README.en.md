@@ -2,7 +2,7 @@
 
 # Pomar Mail
 
-The macOS Mail app: IMAP accounts (iCloud, Gmail, Yahoo and others), conversations, VIPs, flags and blocked remote content.
+The macOS Mail app: IMAP accounts (iCloud, Gmail, Outlook.com, Yahoo and others), conversations, VIPs, flags and blocked remote content.
 
 Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the Mac way of working to any computer running Ubuntu 24.04, especially old Macs. Development happens in `pomar-os`; this repository is a copy synced on every release, for anyone who wants to study or reuse just this program. The interface is in Brazilian Portuguese (in Pomar OS this app is called **Correio**).
 
@@ -16,7 +16,12 @@ Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the M
 - New Message with Cc, Bcc, rich or plain text, drag-and-drop attachments, signatures and Send Later
 - Mail arrives instantly (IMAP IDLE), with notifications and the unread count on the Dock
 - Search with suggestions (From:, Subject:), Smart Mailboxes, Categories and Remind Me
-- Passwords only in the system keyring; Gmail, iCloud and Yahoo with an app password
+- Outlook, Hotmail and Live with “Sign in with Microsoft”: you sign in in the browser (OAuth2 with PKCE) and the app never sees your password
+- Gmail with “Sign in with Google” when the computer has a Google OAuth client configured; without one, with an app password
+- Mailboxes as a tree in the sidebar, like Mail: subfolders inside their parent; New Mailbox, Rename and Delete Mailbox (messages go to the Trash)
+- Two-line previews even for messages not downloaded yet; a new account shows up right away, without a restart
+- Sign-in errors shown in red, and a log without passwords or tokens in ~/.local/state/pomar/correio.log
+- Passwords and tokens only in the system keyring; iCloud and Yahoo with an app password
 
 ## Shortcuts
 
@@ -36,6 +41,22 @@ Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the M
 | ⌘1…⌘5 | favourites |
 | ⇧⌘D | send |
 | ⌥⌘U | raw source |
+
+## Gmail: “Sign in with Google” or an app password
+
+Google only completes the browser sign-in with the app secret (`client_secret`) of a Google OAuth client, and that secret is not part of the public code. So, on a regular install, Mail does not show “Sign in with Google”: it says so in one line and offers an **app password** instead (Google Account ▸ Security ▸ 2-Step Verification ▸ App passwords), which signs in through Gmail's IMAP and SMTP.
+
+To get the button, create your own OAuth client in Google Cloud and put it on the computer:
+
+1. Google Cloud ▸ APIs & Services ▸ OAuth consent screen: External, with the `https://mail.google.com/` scope (while the app is “Testing”, add the accounts that will use it).
+2. Credentials ▸ Create credentials ▸ OAuth client ID ▸ type **Desktop app**.
+3. Put the ID and secret in `/usr/local/share/pomar/correio/oauth.json` (for every user) or in `~/.config/macbook-correio/oauth.json` (just for you):
+
+```json
+{"google": {"client_id": "…apps.googleusercontent.com", "client_secret": "…"}}
+```
+
+Open Add Account again: “Sign in with Google” shows up. Reinstalling Mail leaves your client alone: when a `client_secret` is already installed, the installer keeps the computer's ID and secret pair.
 
 ## Use
 

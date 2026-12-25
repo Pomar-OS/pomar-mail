@@ -3,12 +3,16 @@
 na memória, e uma trava que recusa qualquer conexão fora de 127.0.0.1 (e conta as tentativas).
 Uso: python3 teste_correio.py [caminho/do/correio.py]     SO=trecho filtra os casos; DEPURAR=1 mostra o erro."""
 import os
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.error
+import urllib.request
 import traceback
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_file_location
@@ -20,10 +24,13 @@ os.environ['HOME'] = TMP
 os.environ['XDG_DATA_HOME'] = os.path.join(TMP, 'dados')
 os.environ['XDG_CONFIG_HOME'] = os.path.join(TMP, 'config')
 os.environ['XDG_CACHE_HOME'] = os.path.join(TMP, 'cache')
+os.environ['XDG_STATE_HOME'] = os.path.join(TMP, 'estado')
 os.environ['MACBOOK_APARENCIA'] = 'claro'
 os.environ['POMAR_CORREIO_CHAVEIRO'] = 'memoria'
 os.environ['MACBOOK_CORREIO_SERVIDOR'] = 'teste-correio-' + str(os.getpid())
 os.environ.pop('DBUS_SESSION_BUS_ADDRESS', None)          # nada de notificações de verdade
+for _v in ('http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'):
+    os.environ.pop(_v, None)                              # o OAuth falso é em 127.0.0.1, sem proxy
 APP = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).with_name('correio.py')).resolve()
 AQUI = Path(__file__).resolve().parent
 for p in (str(AQUI), '/usr/local/share/pomar/correio', str(APP.parent)):
@@ -76,7 +83,7 @@ def caso(f):
 
 
 def main():
-    from PyQt5.QtCore import QPoint, QPointF, Qt
+    from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer
     from PyQt5.QtGui import QWheelEvent
     from PyQt5.QtWidgets import QApplication, QMessageBox
     app = QApplication(sys.argv)
@@ -90,6 +97,7 @@ def main():
     import leitor as L
     import mime
     import motor
+    import oauth
     import servidor_falso as SF
     import compor as CP
     # caixas de diálogo não bloqueiam os testes
@@ -281,6 +289,372 @@ def main():
         imap.parar()
         smtp.parar()
 
+
+    # ------------------------------------------------------------ OAuth2 (Entrar com a Microsoft / com o Google)
+    paginas = []
+
+    def navegador(url):
+        """O "navegador": abre a URL de autorização (o OAuth falso aprova e redireciona para o localhost do app)."""
+        def ir():
+            op = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            try:
+                with op.open(url, timeout=10) as r:
+                    paginas.append((r.status, r.read().decode('utf-8')))
+            except urllib.error.HTTPError as e:
+                paginas.append((e.code, e.read().decode('utf-8', 'replace')))
+            except Exception as e:
+                paginas.append((0, repr(e)))
+        threading.Thread(target=ir, daemon=True).start()
+
+    oa_amb = {}
+
+    def oauth_ambiente():
+        """OAuth falso + IMAP/SMTP que só aceitam os tokens emitidos por ele; presets apontados para 127.0.0.1."""
+        if oa_amb:
+            return oa_amb
+        oa = SF.OAuthFalso(client_id='cliente-teste-ms').iniciar()
+        imap = SF.ImapFalso(senha=None, token=oa.aceita).iniciar()
+        smtp = SF.SmtpFalso(senha=None, token=oa.aceita).iniciar()
+        cfg = os.path.join(TMP, 'oauth.json')
+        with open(cfg, 'w') as f:
+            f.write('{"microsoft": {"client_id": "cliente-teste-ms"}, "google": {"client_id": ""}}')
+        oauth.ARQUIVOS_CONFIG[:] = [cfg]
+        oauth.PROVEDORES['microsoft'].update(autorizar=oa.base + '/authorize', token=oa.base + '/token')
+        motor.PROVEDORES['outlook'].update(imap=('127.0.0.1', imap.porta, 'nenhuma'),
+                                           smtp=('127.0.0.1', smtp.porta, 'nenhuma'))
+        oauth.instalar()
+        oa_amb.update(oa=oa, imap=imap, smtp=smtp, cfg=cfg)
+        return oa_amb
+
+    def botao(d, chave):
+        return next(b for b in d.grupo.buttons() if b.property('chave') == chave)
+
+    @caso
+    def oauth_entrar_com_a_microsoft_cria_a_conta():
+        e = oauth_ambiente()
+        oa, imap, smtp = e['oa'], e['imap'], e['smtp']
+        d = K.A.AdicionarConta()
+        botao(d, 'outlook').setChecked(True)
+        d._seguir()
+        assert d.painel_oauth.isVisibleTo(d) and not d.campos.isVisibleTo(d) and d.b_seguir not in d.botoes.buttons()
+        assert d.b_oauth.text() == 'Entrar com a Microsoft' and d.b_oauth.isEnabled(), d.estado.text()
+        assert not d.b_senha_app.isVisibleTo(d)
+        d.abrir_navegador = navegador
+        paginas.clear()
+        d.b_oauth.click()
+        assert esperar(lambda: d.conta is not None, 15), d.estado.text()
+        c = d.conta
+        assert c['email'] == 'ana@exemplo.test' and c['nome'] == 'Ana Lima', c
+        assert c['auth'] == 'oauth2' and c['oauth'] == 'microsoft' and c['provedor'] == 'outlook'
+        q = oa.ultimo_pedido
+        assert q['code_challenge_method'] == 'S256' and len(q['code_challenge']) == 43 and q['state']
+        assert q['redirect_uri'].startswith('http://localhost:') and q['redirect_uri'].endswith('/')
+        assert 'IMAP.AccessAsUser.All' in q['scope'] and 'offline_access' in q['scope']
+        assert paginas and paginas[0][0] == 200 and 'Pronto, pode voltar ao Mail' in paginas[0][1], paginas
+        rt = chaveiro.ler(c['id'], oauth.TIPO_REFRESH)
+        assert rt and rt.startswith('rt-') and rt not in repr(c)
+        assert imap.logins >= 1 and smtp.logins >= 1, 'a conta não foi testada no IMAP e no SMTP'
+        assert ('token', 'authorization_code', 'ok') in oa.log
+        for raiz, _, arqs in os.walk(TMP):       # nenhum token em arquivo
+            for a in arqs:
+                try:
+                    assert rt.encode() not in Path(raiz, a).read_bytes(), f'refresh token em {a}'
+                except OSError:
+                    pass
+        e['conta'] = c
+
+    @caso
+    def oauth_renova_vencido_recusado_rotacao_e_revogado():
+        e = oauth_ambiente()
+        oa, smtp, c = e['oa'], e['smtp'], e.get('conta')
+        assert c, 'depende do caso anterior'
+        n = len(oa.log)
+        t1 = motor.token_oauth(c)
+        assert len(oa.log) == n, 'renovou um token ainda válido'
+        # vencido na memória: renova pelo refresh token, que é trocado (rotação) no chaveiro
+        rt1 = chaveiro.ler(c['id'], oauth.TIPO_REFRESH)
+        oauth._cache[c['id']] = (t1, time.time() - 5)
+        t2 = motor.token_oauth(c)
+        assert t2 != t1 and oa.log[-1] == ('token', 'refresh_token', 'ok')
+        rt2 = chaveiro.ler(c['id'], oauth.TIPO_REFRESH)
+        assert rt2 != rt1 and rt2 in oa.refreshs and rt1 not in oa.refreshs
+        # o servidor recusa o token (a memória ainda o acha válido): renova e tenta de novo, sem erro
+        oa.expirar_acessos()
+        assert motor.testar_conta(c, None)
+        assert oa.log[-1] == ('token', 'refresh_token', 'ok')
+        msg = mime.montar(de=[('Ana Lima', c['email'])], para='bia@exemplo.test', assunto='Por OAuth', texto='oi')
+        motor.enviar(c, msg)
+        assert smtp.recebidas and smtp.recebidas[-1]['para'] == ['bia@exemplo.test']
+        # revogado: erro claro, pedindo "Entrar de novo"
+        oa.revogar()
+        oauth.esquecer(c)
+        try:
+            motor.conectar_imap(c)
+            assert False, 'entrou com o acesso revogado'
+        except oauth.Revogado as ex:
+            assert 'Entrar de novo' in str(ex), ex
+        # Ajustes ▸ Contas ▸ Entrar de novo
+        d = os.path.join(TMP, 'amb-oauth')
+        os.makedirs(d, exist_ok=True)
+        ctl = K.Controle(banco=B.Banco(os.path.join(d, 'c.db')), cfg_arq=os.path.join(d, 'cfg.json'), rede=False)
+        ctl.contas().append(c)
+        aj = K.A.Ajustes(ctl)
+        aj.abas.setCurrentIndex(1)
+        aj.show()
+        app.processEvents()
+        assert aj.c_oauth.isVisible() and not aj.c_senha.isVisible()
+        aj.abrir_navegador = navegador
+        aj.b_reentrar.click()
+        assert esperar(lambda: 'Pronto' in aj.c_estado.text(), 15), aj.c_estado.text()
+        assert esperar(lambda: ctl.ultima.get(c['id']), 15), 'não sincronizou depois de entrar de novo'
+        assert motor.testar_conta(c, None)
+        ctl.parar()
+        aj.close()
+        # remover a conta apaga o refresh token do chaveiro
+        ctl.remover_conta(c['id'])
+        assert chaveiro.ler(c['id'], oauth.TIPO_REFRESH) is None and c['id'] not in oauth._cache
+
+
+    def textos_lateral(j):
+        r = []
+
+        def andar(it):
+            for i in range(it.childCount()):
+                r.append(it.child(i).text(0))
+                andar(it.child(i))
+        andar(j.arvore.invisibleRootItem())
+        return r
+
+    def dirigir_dialogo(passos):
+        """Responde ao diálogo modal que vai abrir (exec_ bloqueia): passos(d) roda quando ele aparece."""
+        def tentar():
+            d = QApplication.activeModalWidget()
+            if isinstance(d, K.A.AdicionarConta):
+                passos(d)
+            else:
+                QTimer.singleShot(50, tentar)
+        QTimer.singleShot(50, tentar)
+
+    @caso
+    def oauth_conta_nova_aparece_na_janela_sem_reiniciar():
+        e = oauth_ambiente()
+        imap = e['imap']
+        amostras.popular(imap)
+        d = os.path.join(TMP, 'amb-oauth-janela')
+        os.makedirs(d, exist_ok=True)
+        ctl = K.Controle(banco=B.Banco(os.path.join(d, 'c.db')), cfg_arq=os.path.join(d, 'cfg.json'))
+        j = K.Janela(ctl)
+        j.resize(1200, 740)
+        j.show()
+        ctl.iniciar()
+        app.processEvents()
+        assert not ctl.contas()
+
+        def passos(dlg):
+            botao(dlg, 'outlook').setChecked(True)
+            dlg._seguir()
+            dlg.abrir_navegador = navegador
+            dlg.b_oauth.click()
+        dirigir_dialogo(passos)
+        c = ctl.adicionar_conta(j)
+        assert c, 'a conta não foi criada'
+        assert esperar(lambda: 'Outlook.com' in textos_lateral(j) and 'Caixa de Entrada' in textos_lateral(j)
+                       and j.lista.count() > 0, 15), (textos_lateral(j), j.lista.count())
+        assert c['id'] in ctl._progresso_t, 'a sincronização não avisou o progresso (a janela só veria no fim)'
+        ctl.parar()
+        j.close()
+
+
+    @caso
+    def oauth_google_sem_permissao_de_email_erro_visivel_e_diario():
+        e = oauth_ambiente()
+        oa = e['oa']
+        with open(e['cfg'], 'w') as f:
+            f.write('{"microsoft": {"client_id": "cliente-teste-ms"}, "google": {"client_id": "cliente-teste-ms", '
+                    '"client_secret": "segredo-de-teste"}}')
+        oa.client_secret = 'segredo-de-teste'
+        g = oauth.PROVEDORES['google']
+        antes = dict(g)
+        g.update(autorizar=oa.base + '/authorize', token=oa.base + '/token')
+        motor.PROVEDORES['gmail'].update(imap=('127.0.0.1', e['imap'].porta, 'nenhuma'),
+                                         smtp=('127.0.0.1', e['smtp'].porta, 'nenhuma'))
+        try:
+            # consentimento granular do Google: a caixa do Gmail desmarcada → mensagem clara, nada guardado
+            oa.escopos = 'openid https://www.googleapis.com/auth/userinfo.email'
+            d = K.A.AdicionarConta()
+            botao(d, 'gmail').setChecked(True)
+            d._seguir()
+            d.show()
+            d.abrir_navegador = navegador
+            paginas.clear()
+            avisos.clear()
+            d.b_oauth.click()
+            assert esperar(lambda: 'Faltou permitir' in d.estado.text(), 15), d.estado.text()
+            assert d.conta is None and d.estado.objectName() == 'erro'
+            assert any('Faltou permitir' in a for a in avisos), avisos             # caixa de aviso também
+            assert esperar(lambda: paginas, 5) and 'Não deu certo' in paginas[0][1], paginas  # e no navegador
+            assert q_ok(oa.ultimo_pedido)
+            # com a permissão: entra (o client secret vai na troca)
+            oa.escopos = 'openid https://mail.google.com/ https://www.googleapis.com/auth/userinfo.email'
+            d.b_oauth.click()
+            assert esperar(lambda: d.conta is not None, 15), d.estado.text()
+            assert d.conta['oauth'] == 'google' and d.conta['provedor'] == 'gmail'
+            q = oa.ultimo_pedido
+            assert q.get('access_type') == 'offline' and q.get('prompt') == 'consent'
+            assert 'https://mail.google.com/' in q['scope']
+            d.close()
+            # código inválido na troca: não é "acesso revogado"
+            try:
+                oauth._post(oa.base + '/token', dict(grant_type='authorization_code', code='code-invalido',
+                                                     client_id='cliente-teste-ms', client_secret='segredo-de-teste',
+                                                     redirect_uri='http://localhost:1/', code_verifier='x'),
+                            'Google', troca=True)
+                assert False
+            except oauth.ErroOAuth as ex:
+                assert not isinstance(ex, oauth.Revogado) and 'código da entrada' in str(ex), ex
+        finally:
+            g.clear()
+            g.update(antes)
+            oa.escopos = None
+            oa.client_secret = None
+            with open(e['cfg'], 'w') as f:
+                f.write('{"microsoft": {"client_id": "cliente-teste-ms"}, "google": {"client_id": ""}}')
+        # o diário: existe, 0600, tem os passos e nenhum segredo
+        import diario
+        arq = diario.caminho()
+        assert os.path.isfile(arq) and (os.stat(arq).st_mode & 0o777) == 0o600, arq
+        t = Path(arq).read_text()
+        assert 'oauth: Google: entrada iniciada' in t and 'Faltou permitir' in t and 'imap:' in t, t[-2000:]
+        assert 'segredo-de-teste' not in t and 'code-invalido' not in t
+        assert not re.search(r'\b(at|rt)-\d+-', t) and not re.search(r'code-\d+-', t), 'token no diário'
+        assert diario.limpar('auth=Bearer abc.def x') == 'auth=Bearer *** x'
+        assert 'abc' not in diario.limpar('{"refresh_token": "abc"}')
+
+    def q_ok(q):
+        return q.get('code_challenge_method') == 'S256' and q.get('redirect_uri', '').startswith('http://localhost:')
+
+    @caso
+    def oauth_state_errado_negado_tempo_pkce_e_sem_client_id():
+        e = oauth_ambiente()
+        oa = e['oa']
+        # state errado: recusado (400), e nada é trocado no endpoint de token
+        ent = oauth.Entrada('microsoft')
+        res = []
+
+        def forjado(url):
+            def ir():
+                time.sleep(0.2)
+                try:
+                    urllib.request.build_opener(urllib.request.ProxyHandler({})).open(
+                        f'http://127.0.0.1:{ent.porta}/?code=code-forjado&state=outro', timeout=5)
+                    res.append(200)
+                except urllib.error.HTTPError as ex:
+                    res.append(ex.code)
+                ent.cancelar()
+            threading.Thread(target=ir, daemon=True).start()
+        ent.abrir = forjado
+        n = len(oa.log)
+        try:
+            ent.executar()
+            assert False, 'aceitou state errado'
+        except oauth.Cancelado:
+            pass
+        assert res == [400] and len(oa.log) == n, (res, oa.log[n:])
+        # acesso negado pela pessoa
+        oa.negar = True
+        try:
+            oauth.Entrada('microsoft', abrir=navegador).executar()
+            assert False, 'seguiu com o acesso negado'
+        except oauth.Cancelado as ex:
+            assert 'negado' in str(ex), ex
+        finally:
+            oa.negar = False
+        # tempo esgotado
+        t0 = time.time()
+        try:
+            oauth.Entrada('microsoft', abrir=lambda u: None, tempo=0.6).executar()
+            assert False, 'não acabou o tempo'
+        except oauth.Cancelado as ex:
+            assert 'tempo' in str(ex) and time.time() - t0 < 5, ex
+        # PKCE: verificador errado é recusado pelo endpoint de token
+        q = dict(client_id='cliente-teste-ms', response_type='code', code_challenge_method='S256',
+                 code_challenge=oauth.pkce()[1], redirect_uri='http://localhost:1/', state='x')
+        code = dict(__import__('urllib.parse').parse.parse_qsl(oa.autorizar(q).split('?', 1)[1]))['code']
+        try:
+            oauth._post(oa.base + '/token', dict(grant_type='authorization_code', code=code, client_id=q['client_id'],
+                                                 redirect_uri=q['redirect_uri'], code_verifier='errado'), 'Microsoft')
+            assert False, 'aceitou PKCE errado'
+        except oauth.Revogado:
+            pass
+        # id_token
+        assert oauth.ler_id_token('x.' + oauth._b64url(b'{"email":"a@b.test"}') + '.')['email'] == 'a@b.test'
+        assert oauth.ler_id_token('lixo') == {}
+        # sem client ID: mensagem clara (nada de abrir o navegador nem quebrar)
+        oauth.ARQUIVOS_CONFIG[:] = [os.path.join(TMP, 'nao-existe.json')]
+        try:
+            assert not oauth.configurado('microsoft') and not oauth.configurado('google')
+            try:
+                oauth.Entrada('microsoft', abrir=lambda u: (_ for _ in ()).throw(AssertionError('abriu')))
+                assert False, 'sem client ID e não avisou'
+            except oauth.SemClientId as ex:
+                assert 'client ID' in str(ex) and 'oauth.json' in str(ex), ex
+            d = K.A.AdicionarConta()
+            botao(d, 'gmail').setChecked(True)
+            d._seguir()
+            # Google sem configuração: nada de botão; vai direto para a senha de app, com um aviso curto
+            assert d.campos.isVisibleTo(d) and not d.painel_oauth.isVisibleTo(d) and d.b_seguir in d.botoes.buttons()
+            assert 'não está disponível' in d.ajuda.text() and 'senha de app' in d.ajuda.text(), d.ajuda.text()
+            d.reject()
+            # Outlook.com sem client ID: o botão fica, desligado, com a explicação
+            d = K.A.AdicionarConta()
+            botao(d, 'outlook').setChecked(True)
+            d._seguir()
+            assert d.painel_oauth.isVisibleTo(d) and not d.b_oauth.isEnabled()
+            assert 'client ID' in d.estado.text(), d.estado.text()
+            d.reject()
+        finally:
+            oauth.ARQUIVOS_CONFIG[:] = [e['cfg']]
+        # Google com client ID e sem client_secret (a cópia pública): também vai para a senha de app
+        cfg2 = os.path.join(TMP, 'oauth-sem-segredo.json')
+        with open(cfg2, 'w') as f:
+            f.write('{"google": {"client_id": "x.apps.googleusercontent.com", "client_secret": ""}}')
+        oauth.ARQUIVOS_CONFIG[:] = [cfg2]
+        try:
+            assert not oauth.configurado('google')
+            try:
+                oauth.client('google')
+                assert False, 'Google sem client_secret passou'
+            except oauth.SemClientId as ex:
+                assert 'client_secret' in str(ex) and 'senha de app' in str(ex), ex
+            d = K.A.AdicionarConta()
+            botao(d, 'gmail').setChecked(True)
+            d._seguir()
+            assert d.provedor_oauth() is None and not d.painel_oauth.isVisibleTo(d) and d.campos.isVisibleTo(d)
+            assert 'senha de app' in d.ajuda.text(), d.ajuda.text()
+            d.reject()
+            with open(cfg2, 'w') as f:            # com o segredo: o botão volta
+                f.write('{"google": {"client_id": "x.apps.googleusercontent.com", "client_secret": "s"}}')
+            d = K.A.AdicionarConta()
+            botao(d, 'gmail').setChecked(True)
+            d._seguir()
+            assert d.provedor_oauth() == 'google' and d.painel_oauth.isVisibleTo(d) and d.b_oauth.isEnabled()
+            assert d.b_senha_app.isVisibleTo(d)
+            d.reject()
+        finally:
+            oauth.ARQUIVOS_CONFIG[:] = [e['cfg']]
+        oauth.ARQUIVOS_CONFIG[:] = [os.path.join(TMP, 'nao-existe.json')]
+        try:
+            # conta OAuth sem refresh token no chaveiro: erro claro
+            try:
+                oauth.token_para(dict(id='sem-rt', email='x@exemplo.test', auth='oauth2', oauth='microsoft'))
+                assert False
+            except oauth.ErroOAuth as ex:
+                assert 'Entrar de novo' in str(ex) or 'client ID' in str(ex), ex
+        finally:
+            oauth.ARQUIVOS_CONFIG[:] = [e['cfg']]
+        for k in ('oa', 'imap', 'smtp'):
+            e[k].parar()
+
     @caso
     def tls_ssl_e_starttls_com_certificado_proprio():
         crt, key = os.path.join(TMP, 'srv.crt'), os.path.join(TMP, 'srv.key')
@@ -324,6 +698,281 @@ def main():
         assert nomes[0] == 'Favoritos' and 'Exemplo' in nomes, nomes
         assert ctl.atualizar_dock() == b.nao_lidas('inbox')
         fechar(imap, smtp, ctl, j)
+
+
+    @caso
+    def previas_preenchidas_so_das_visiveis_e_aviso_unico():
+        # text/plain vazio com HTML: a prévia vem do HTML (sem o enchimento invisível das newsletters)
+        bruto = (b'From: a@b.test\r\nTo: c@d.test\r\nSubject: x\r\nMIME-Version: 1.0\r\nContent-Type: multipart/'
+                 b'alternative; boundary="b"\r\n\r\n--b\r\nContent-Type: text/plain\r\n\r\n \r\n--b\r\nContent-Type: '
+                 b'text/html; charset=utf-8\r\n\r\n<html><style>p{}</style><body><p>Ol\xc3\xa1 do HTML'
+                 b'\xe2\x80\x8c\xc2\xa0\xe2\x80\x8c</p></body></html>\r\n--b--\r\n')
+        assert mime.ler(bruto)['previa'] == 'Olá do HTML', mime.ler(bruto)['previa']
+        n_ant = motor.PREVIA_N
+        motor.PREVIA_N = 0                     # nenhum corpo vem junto na sincronização
+        try:
+            imap, smtp, ctl, j, conta = ambiente()
+        finally:
+            motor.PREVIA_N = n_ant
+        try:
+            assert esperar(lambda: j.lista.count() >= 5)
+            imap.pedidos_body.clear()
+            # a lista pede as prévias que faltam (só as visíveis), com BODY.PEEK[]<0.65536>, e se refaz
+            assert esperar(lambda: all(j.lista.item(i).data(Qt.UserRole)['msg']['previa']
+                                       for i in range(j.lista.count())), 15), \
+                [j.lista.item(i).data(Qt.UserRole)['msg']['assunto'] for i in range(j.lista.count())
+                 if not j.lista.item(i).data(Qt.UserRole)['msg']['previa']]
+            assert imap.pedidos_body and all(p == 'BODY.PEEK[]<0.65536>' for p in imap.pedidos_body), \
+                imap.pedidos_body
+            reuniao = next(j.lista.item(i).data(Qt.UserRole)['msg'] for i in range(j.lista.count())
+                           if 'planejamento' in (j.lista.item(i).data(Qt.UserRole)['msg']['assunto'] or ''))
+            assert 'reunião' in reuniao['previa'].lower(), reuniao['previa']
+            assert '\\Seen' not in reuniao['flags'], 'a prévia marcou como lida'
+            n = len(imap.pedidos_body)
+            j.recarregar()
+            esperar(lambda: False, 1)
+            assert len(imap.pedidos_body) == n, 'pediu de novo as mesmas prévias'
+            # o aviso do meio: um só, que troca o texto (nada de avisos empilhados)
+            w0 = j.leitor.widget()
+            for t in ('Nenhuma Mensagem', 'Nenhuma Mensagem Selecionada', 'Nenhuma Mensagem'):
+                j.leitor.vazio(t)
+                app.processEvents()
+            from PyQt5.QtWidgets import QLabel
+            vis = [l for l in j.leitor.findChildren(QLabel) if l.objectName() == 'vazio' and l.isVisible()]
+            assert j.leitor.widget() is w0 and len(vis) == 1 and vis[0].text() == 'Nenhuma Mensagem', \
+                [l.text() for l in vis]
+            assert j.leitor.widget().testAttribute(Qt.WA_StyledBackground)
+        finally:
+            fechar(imap, smtp, ctl, j)
+
+
+    @caso
+    def barra_lateral_em_arvore_ordem_natural_e_mover_para():
+        # a árvore pura (motor): aninhamento, \Noselect, ordem natural sem acento, especiais primeiro, [Gmail]
+        P = [dict(nome=n, delim='/', especial=e) for n, e in [
+            ('INBOX', 'inbox'), ('INBOX/10 - Cursos', ''), ('INBOX/2 - Udemy', ''), ('INBOX/4 - Linux/Basic', ''),
+            ('Deleted', 'trash'), ('Deleted/1 - Velhas', ''), ('Trash', ''), ('Archive', 'archive'),
+            ('Arquivo Morto', ''), ('Sent', 'sent'), ('Drafts', 'drafts'), ('Junk', 'junk'), ('Ábaco', ''),
+            ('abelha', ''), ('[Gmail]/Todos', 'all'), ('[Gmail]/Importante', '')]]
+        arv = motor.arvore_pastas(P)
+        nomes = [n['caminho'] for n in arv]
+        assert nomes[:7] == ['INBOX', 'Drafts', 'Sent', 'Junk', 'Deleted', 'Archive', '[Gmail]/Todos'], nomes
+        assert nomes[7:] == ['[Gmail]', 'Ábaco', 'abelha', 'Arquivo Morto', 'Trash'], nomes
+        inbox = arv[0]
+        assert [f['rotulo'] for f in inbox['filhos']] == ['2 - Udemy', '4 - Linux', '10 - Cursos']
+        linux = inbox['filhos'][1]
+        assert linux['pasta'] is None and [f['rotulo'] for f in linux['filhos']] == ['Basic']
+        assert [f['rotulo'] for f in arv[4]['filhos']] == ['1 - Velhas']
+        # na janela, com um servidor que tem subpastas e um pai \Noselect
+        imap = SF.ImapFalso(senha=SENHA)
+        for n in ('INBOX/10 - Cursos', 'INBOX/2 - Udemy', 'INBOX/Projetos/Ativos', 'Trash/1 - Velhas',
+                  'Arquivo Morto'):
+            imap.caixas[n] = SF.Caixa(n)
+        imap.caixas['INBOX/Projetos'] = SF.Caixa('INBOX/Projetos', noselect=True)
+        imap.entregar('INBOX/2 - Udemy', amostras.conjunto()[0][1])
+        imap.iniciar()
+        smtp = SF.SmtpFalso(senha=SENHA).iniciar()
+        d = os.path.join(TMP, 'amb-arvore')
+        os.makedirs(d, exist_ok=True)
+        ctl = K.Controle(banco=B.Banco(os.path.join(d, 'c.db')), cfg_arq=os.path.join(d, 'cfg.json'), rede=False)
+        conta = dict(id='arv', provedor='outra', descricao='Árvore', nome='Ana', email='ana@exemplo.test',
+                     usuario='ana@exemplo.test', imap=['127.0.0.1', imap.porta, 'nenhuma'],
+                     smtp=['127.0.0.1', smtp.porta, 'nenhuma'], auth='senha', salvar_enviadas=True, assinatura='')
+        chaveiro.gravar('arv', 'imap', SENHA)
+        ctl.contas().append(conta)
+        j = K.Janela(ctl)
+        j.show()
+        ctl.iniciar()
+        try:
+            assert esperar(lambda: ctl.ultima.get('arv'), 15)
+            esperar(lambda: not j.recarga.isActive(), 2)
+            j.encher_lateral()
+            sec = next(j.arvore.topLevelItem(i) for i in range(j.arvore.topLevelItemCount())
+                       if j.arvore.topLevelItem(i).text(0) == 'Árvore')
+            raiz = [sec.child(i).text(0) for i in range(sec.childCount())]
+            assert raiz[:6] == ['Caixa de Entrada', 'Rascunhos', 'Enviadas', 'Lixo Eletrônico', 'Lixo', 'Arquivo'], raiz
+            assert raiz[6:] == ['Arquivo Morto', 'Notícias'], raiz
+            cx = sec.child(0)
+            filhos = [cx.child(i).text(0) for i in range(cx.childCount())]
+            assert filhos == ['2 - Udemy', '10 - Cursos', 'Projetos'], filhos
+            proj = cx.child(2)
+            assert not (proj.flags() & Qt.ItemIsSelectable) and proj.child(0).text(0) == 'Ativos'
+            assert sec.child(4).child(0).text(0) == '1 - Velhas'          # subpasta do Lixo, dentro dele
+            udemy = cx.child(0)
+            assert udemy.data(0, Qt.UserRole + 2) == 1                     # não lidas na subpasta
+            # aberta/fechada lembrada
+            assert not cx.isExpanded()
+            cx.setExpanded(True)
+            assert 'arv\x00INBOX' in ctl.cfg.get('lateral_abertas', [])
+            j.encher_lateral()
+            sec = next(j.arvore.topLevelItem(i) for i in range(j.arvore.topLevelItemCount())
+                       if j.arvore.topLevelItem(i).text(0) == 'Árvore')
+            assert sec.child(0).isExpanded()
+            # Mover para: a mesma árvore, subpastas em submenus
+            j.escolher(('pasta', 'arv', 'INBOX/2 - Udemy'))
+            assert esperar(lambda: j.lista.count() == 1)
+            j.lista.setCurrentRow(0)
+            from PyQt5.QtWidgets import QMenu
+            m = QMenu()
+            j._encher_mover(m)
+            tops = [a.text() for a in m.actions()]
+            assert tops[:6] == ['Caixa de Entrada', 'Rascunhos', 'Enviadas', 'Lixo Eletrônico', 'Lixo', 'Arquivo'], tops
+            sub = m.actions()[0].menu()
+            assert sub and 'Projetos' in [a.text() for a in sub.actions()], [a.text() for a in sub.actions()]
+        finally:
+            ctl.parar()
+            j.close()
+            imap.parar()
+            smtp.parar()
+
+
+    @caso
+    def caixas_apagar_renomear_criar_com_confirmacao():
+        from PyQt5.QtWidgets import QMessageBox, QInputDialog
+        imap, smtp, ctl, j, conta = ambiente()
+        cid = conta['id']
+        try:
+            for n in ('Projetos', 'Projetos/2026', 'Projetos/2026/Março', 'Velha'):
+                imap.caixas[n] = SF.Caixa(n)
+            msg = lambda a: mime.montar([('X', 'x@exemplo.test')], [('Ana', 'ana@exemplo.test')], a, 'corpo').as_bytes()
+            imap.entregar('Projetos', msg('P1'))
+            imap.entregar('Projetos/2026', msg('P2'))
+            for i in range(3):
+                imap.entregar('Projetos/2026/Março', msg(f'P3-{i}'))
+            imap.entregar('Velha', msg('V1'))
+            ctl.ultima.pop(cid, None)
+            ctl.sincronizar(cid)
+            assert esperar(lambda: ctl.ultima.get(cid) and ctl.banco.pasta(cid, 'Projetos/2026/Março'), 15)
+            lixo_antes = len(imap.caixas['Trash'].msgs)
+
+            # contar no servidor (STATUS): 5 mensagens, 2 subpastas
+            r = []
+            ctl.pedir(cid, 'contar_caixas', 'Projetos', ao_fim=lambda x, e: r.append((x, e)))
+            assert esperar(lambda: r, 8) and r[0] == ({'mensagens': 5, 'subpastas': 2}, None), r
+
+            # especiais: recusa (no menu fica desabilitado; pela sessão, erro claro; nada muda no servidor)
+            assert not j._caixa_comum(('pasta', cid, 'INBOX')) and not j._caixa_comum(('pasta', cid, 'Trash'))
+            assert j._caixa_comum(('pasta', cid, 'Projetos'))
+            for esp in ('INBOX', 'Sent', 'Drafts', 'Trash', 'Junk', 'Archive'):
+                r = []
+                ctl.pedir(cid, 'apagar_pasta', esp, ao_fim=lambda x, e: r.append(e))
+                assert esperar(lambda: r, 8) and r[0] and 'caixa especial' in r[0], (esp, r)
+                assert esp in imap.caixas
+            avisos = []
+            orig_info = QMessageBox.information
+            QMessageBox.information = staticmethod(lambda *a, **k: avisos.append(a[2]))
+            try:
+                j.apagar_caixa(('pasta', cid, 'INBOX'))
+            finally:
+                QMessageBox.information = orig_info
+            assert avisos and 'caixa especial' in avisos[0], avisos
+
+            # apagar com subpastas, pela janela: a confirmação diz quantas e que vão para o Lixo
+            vistos = []
+
+            def responder(clicar):
+                def tentar():
+                    d = QApplication.activeModalWidget()
+                    if isinstance(d, QMessageBox) and d.objectName() == 'confirmar_apagar_caixa':
+                        vistos.append(d.text() + ' ' + d.informativeText())
+                        b = next(b for b in d.buttons() if b.text() == clicar)
+                        b.click()
+                    else:
+                        QTimer.singleShot(30, tentar)
+                QTimer.singleShot(30, tentar)
+            responder('Cancelar')
+            j.apagar_caixa(('pasta', cid, 'Projetos'))
+            assert esperar(lambda: vistos, 8)
+            esperar(lambda: False, 0.5)
+            assert 'Projetos' in imap.caixas and len(imap.caixas['Trash'].msgs) == lixo_antes   # cancelou: nada
+            assert '“Projetos”' in vistos[0] and '5 mensagens' in vistos[0] and '2 subpastas' in vistos[0] \
+                and 'Lixo' in vistos[0], vistos[0]
+            j.escolher(('pasta', cid, 'Projetos/2026'))
+            vistos.clear()
+            responder('Apagar')
+            j.apagar_caixa(('pasta', cid, 'Projetos'))
+            assert esperar(lambda: not any(k.startswith('Projetos') for k in imap.caixas), 15), list(imap.caixas)
+            assert imap.apagadas[-3:] == ['Projetos/2026/Março', 'Projetos/2026', 'Projetos'], imap.apagadas
+            assert len(imap.caixas['Trash'].msgs) == lixo_antes + 5                 # nada se perdeu
+            assert esperar(lambda: not any(p['nome'].startswith('Projetos') for p in ctl.banco.pastas(cid)), 5)
+            assert j.caixa == ('fav', 'inbox')                                       # saiu da caixa apagada
+            esperar(lambda: False, 0.3)
+            nomes = [j.arvore.topLevelItem(i).child(k).text(0) for i in range(j.arvore.topLevelItemCount())
+                     for k in range(j.arvore.topLevelItem(i).childCount())]
+            assert 'Projetos' not in nomes and 'Velha' in nomes, nomes
+            assert esperar(lambda: len(ctl.banco.caixa(cid, 'Trash')) >= lixo_antes + 5, 8)  # Lixo atualizado
+
+            # renomear (mantém a mãe e leva as subpastas)
+            imap.caixas['Velha/Sub'] = SF.Caixa('Velha/Sub')
+            r = []
+            ctl.pedir(cid, 'listar_pastas', ao_fim=lambda x, e: r.append(e))
+            esperar(lambda: r, 8)
+            orig = QInputDialog.getText
+            QInputDialog.getText = staticmethod(lambda *a, **k: ('Antiga 2', True))
+            try:
+                j.renomear_caixa(('pasta', cid, 'Velha'))
+            finally:
+                QInputDialog.getText = orig
+            assert esperar(lambda: 'Antiga 2' in imap.caixas and 'Antiga 2/Sub' in imap.caixas, 8), list(imap.caixas)
+            assert 'Velha' not in imap.caixas
+            assert esperar(lambda: ctl.banco.pasta(cid, 'Antiga 2') and not ctl.banco.pasta(cid, 'Velha'), 8)
+            assert esperar(lambda: len(ctl.banco.caixa(cid, 'Antiga 2')) == 1, 8)
+            assert esperar(lambda: j.caixa == ('pasta', cid, 'Antiga 2'), 5), j.caixa
+            # renomear especial: recusa
+            r = []
+            ctl.pedir(cid, 'renomear_pasta', 'INBOX', 'Outra', ao_fim=lambda x, e: r.append(e))
+            assert esperar(lambda: r, 8) and 'caixa especial' in (r[0] or '')
+
+            # nova caixa dentro de outra (o diálogo escolhe a mãe)
+            d = K.A.NovaCaixa(j, ctl, cid, 'Antiga 2', K.NOMES_ESPECIAIS)
+            assert d.pai() == 'Antiga 2' and not d.b_ok.isEnabled()
+            assert d.c_onde.itemData(0) is None and d.c_onde.findData('INBOX') > 0
+            d.c_nome.setText('Recibos')
+            assert d.b_ok.isEnabled() and d.nome() == 'Recibos'
+            r = []
+            ctl.pedir(cid, 'criar_pasta', d.nome(), d.pai(), ao_fim=lambda x, e: r.append((x, e)))
+            assert esperar(lambda: r, 8) and r[0] == ('Antiga 2/Recibos', None), r
+            assert 'Antiga 2/Recibos' in imap.caixas and ctl.banco.pasta(cid, 'Antiga 2/Recibos')
+        finally:
+            fechar(imap, smtp, ctl, j)
+
+
+    @caso
+    def sair_durante_sincronizacao_grande_sem_queda():
+        # ⌘Q no meio da primeira sincronização de uma caixa grande: os trabalhadores param e saem (antes, um deles
+        # avisava o Controle do Qt já apagado e o app caía com SIGSEGV ao fechar)
+        imap = SF.ImapFalso(senha=SENHA)
+        base = mime.montar([('Loja', 'l@exemplo.test')], [('Ana', 'ana@exemplo.test')], 'Oferta 0', 'x').as_bytes()
+        for i in range(3000):
+            imap.entregar('INBOX', base.replace(b'Oferta 0', f'Oferta {i}'.encode()))
+        imap.iniciar()
+        d = os.path.join(TMP, 'amb-sair')
+        os.makedirs(d, exist_ok=True)
+        ctl = K.Controle(banco=B.Banco(os.path.join(d, 'c.db')), cfg_arq=os.path.join(d, 'cfg.json'), rede=False)
+        conta = dict(id='gr', provedor='outra', descricao='Grande', nome='Ana', email='ana@exemplo.test',
+                     usuario='ana@exemplo.test', imap=['127.0.0.1', imap.porta, 'nenhuma'],
+                     smtp=['127.0.0.1', 1, 'nenhuma'], auth='senha', salvar_enviadas=False, assinatura='')
+        chaveiro.gravar('gr', 'imap', SENHA)
+        ctl.contas().append(conta)
+        progresso = []
+        ctl.progresso.connect(progresso.append)
+        ctl.iniciar()
+        try:
+            assert esperar(lambda: progresso, 15), 'a sincronização não começou'
+            ts = list(ctl.trabalhadores.values()) + list(ctl.previas.values())
+            t0 = time.time()
+            ctl.parar()
+            assert time.time() - t0 < 4 and not any(t.is_alive() for t in ts), 'trabalhador não saiu'
+            n = ctl.banco.db.execute("SELECT count(*) FROM msgs WHERE conta='gr'").fetchone()[0]
+            assert n < 1500, f'não parou no meio ({n})'
+            # o aviso de progresso depois de fechar não fala com o Qt: interrompe
+            try:
+                ctl._avisar('gr')
+                assert False, 'deveria interromper'
+            except motor.Interrompido:
+                pass
+        finally:
+            imap.parar()
 
     @caso
     def bandeiras_lida_mover_arquivar_apagar():

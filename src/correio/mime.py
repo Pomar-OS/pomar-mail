@@ -183,6 +183,7 @@ def html_para_texto(html):
 
 def previa(texto, n=220):
     """As primeiras linhas úteis (sem citações '>' e sem 'Em ... escreveu:'), numa linha só."""
+    texto = re.sub('[\u200b\u200c\u200d\u2007\u00ad\ufeff\u034f\u2060]', '', texto or '')   # enchimento invisível
     linhas = []
     for l in (texto or '').splitlines():
         l = l.strip()
@@ -222,7 +223,8 @@ def ler(bruto):
             anexos.append(dict(nome=nome_seguro(nome), tipo=tipo, tamanho=len(dados), secao=sec, cid=cid,
                                inline=bool(cid) and disp != 'attachment' and tipo.startswith('image/'),
                                cte=(p.get('Content-Transfer-Encoding') or '7bit').lower()))
-    texto_busca = html_para_texto(html) if (texto is None and html) else (texto or '')
+    # text/plain vazio (só espaços) com HTML ao lado: a prévia e a busca vêm do HTML, como no Mail
+    texto_busca = html_para_texto(html) if (html and not (texto or '').strip()) else (texto or '')
     cab.update(texto=texto, html=html, anexos=anexos, previa=previa(texto_busca), texto_busca=texto_busca,
                talvez_anexo=any(not a['inline'] for a in anexos))
     return cab
