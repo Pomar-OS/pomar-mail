@@ -340,6 +340,20 @@ def lista_nomes(lst):
     return ', '.join(n or e for n, e in lst)
 
 
+class Avatar(QWidget):
+    """O avatar desenhado por nós: o QLabel com pixmap 2x sai cortado no tema claro do Kvantum (MacTahoe)."""
+
+    def __init__(self, px, tam):
+        super().__init__()
+        self.px = px
+        self.setFixedSize(tam, tam)
+
+    def paintEvent(self, e):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.SmoothPixmapTransform)
+        p.drawPixmap(self.rect(), self.px)
+
+
 class CartaoMensagem(QFrame):
     """Uma mensagem da conversa (aberta ou recolhida)."""
     pediu_abrir = pyqtSignal(int)
@@ -361,10 +375,8 @@ class CartaoMensagem(QFrame):
         m = self.msg
         h = QHBoxLayout()
         h.setSpacing(12)
-        av = QLabel()
         tam = 40 if self.aberta else 28
-        av.setPixmap(avatar(m['de_nome'], m['de_email'], tam))
-        av.setFixedSize(tam, tam)
+        av = Avatar(avatar(m['de_nome'], m['de_email'], tam), tam)
         h.addWidget(av, 0, Qt.AlignTop)
         v = QVBoxLayout()
         v.setSpacing(1)
