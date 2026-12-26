@@ -1,5 +1,5 @@
 """Diálogos do Correio: Adicionar Conta (provedores do Mail: iCloud, Google, Outlook.com, Yahoo!, Outra Conta de
-Mail…), Ajustes (Geral, Contas, Privacidade, Visualização, Escrever, Assinaturas) e Nova Caixa Inteligente.
+Mail…), Ajustes (Geral, Contas, Privacidade, Visualização, Escrever, Assinaturas, Regras) e Nova Caixa Inteligente.
 A senha digitada vai direto para o chaveiro, depois que o servidor a aceita; nunca para arquivo.
 Outlook.com e Google: "Entrar com a Microsoft" / "Entrar com o Google" no navegador (oauth.py), sem senha aqui;
 em Ajustes ▸ Contas, "Entrar de novo" se o acesso for revogado."""
@@ -677,12 +677,45 @@ class Ajustes(QDialog):
         self.abas.addTab(a, 'Assinaturas')
         self.lista_ass.currentRowChanged.connect(self._mostrar_ass)
         self._ass_ant = None
+        # Regras (a janela própria, editor_regras.py)
+        import editor_regras
+        rg = QWidget()
+        vr = QVBoxLayout(rg)
+        self.regras_txt = QLabel('')
+        self.regras_txt.setWordWrap(True)
+        vr.addWidget(self.regras_txt)
+        tr = QLabel('Regras movem, marcam como lidas, sinalizam ou mandam para o Lixo as mensagens novas da Caixa de '
+                    'Entrada, pelo remetente, destinatário, assunto, corpo ou anexo. Funcionam enquanto o '
+                    f'{editor_regras.nome_app()} está aberto.')
+        tr.setWordWrap(True)
+        tr.setStyleSheet(f'color: {css(cores()["sub"])};')
+        vr.addWidget(tr)
+        self.b_regras = QPushButton('Editar Regras…')
+        self.b_regras.clicked.connect(self._abrir_regras)
+        hr = QHBoxLayout()
+        hr.addWidget(self.b_regras)
+        hr.addStretch(1)
+        vr.addLayout(hr)
+        vr.addStretch(1)
+        self.abas.addTab(rg, 'Regras')
+        self._contar_regras()
         self._encher()
         b = QDialogButtonBox()
         b.addButton('Fechar', QDialogButtonBox.AcceptRole)
         b.accepted.connect(self.accept)
         v.addWidget(b)
         self.accepted.connect(self.aplicar)
+
+    def _contar_regras(self):
+        lst = getattr(self.ctl, 'regras', None) or []
+        n, a = len(lst), sum(1 for r in lst if r.get('ativa', True))
+        self.regras_txt.setText('Nenhuma regra.' if not n else
+                                f'{n} {"regra" if n == 1 else "regras"}, {a} {"ativa" if a == 1 else "ativas"}.')
+
+    def _abrir_regras(self):
+        import editor_regras
+        editor_regras.JanelaRegras(self.ctl, self).exec_()
+        self._contar_regras()
 
     def _encher(self):
         self.lista.clear()

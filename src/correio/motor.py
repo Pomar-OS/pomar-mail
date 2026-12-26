@@ -9,6 +9,9 @@
   UIDVALIDITY. Os corpos pequenos vêm junto (a prévia de duas linhas); os outros, ao abrir.
 - Mover, Arquivar, Apagar (para o Lixo), Spam, marcadores (\\Seen, \\Flagged e as cores do Mail: $MailFlagBit0-2),
   Rascunhos (APPEND em Rascunhos, trocando o anterior), Enviadas (APPEND, menos Gmail e Outlook, que já guardam).
+- Regras (regras.py): nas mensagens novas da Caixa de Entrada, a cada sincronização (IDLE, intervalo, Obter
+  Mensagens), e com "Aplicar Agora" numa caixa; as ações vão em lote ao servidor (STORE, MOVE).
+- Apagar Todas as Mensagens de uma caixa (para o Lixo) e Esvaziar o Lixo (de vez), em lotes por UID, sem baixar nada.
 - Trabalhador: uma fila por conta, numa linha de execução; o resultado volta por uma função (o app usa um sinal Qt).
 
 A senha só passa pela memória: vem do chaveiro na hora de conectar e não é guardada nem impressa.
@@ -27,6 +30,7 @@ import traceback
 import chaveiro
 import diario
 import mime
+import regras as R
 from banco import Banco, flags_set
 
 TEMPO = 30                       # segundos de espera da rede
@@ -470,7 +474,10 @@ class Sessao:
         self.conta, self.banco = conta, banco
         self.im = None
         self.selecionada = None
+        self.uidvalidity = 0
         self.caps = set()
+        self._novos_todos = []
+        self.regras = None           # função () → as regras (regras.py) desta conta; o Controle liga
 
     @property
     def cid(self):
@@ -512,6 +519,11 @@ class Sessao:
             self.selecionada = None
             raise ErroCorreio(f'Não foi possível abrir a caixa “{pasta}”.')
         self.selecionada = chave
+        # o UIDVALIDITY só vem na resposta do SELECT (e o imaplib o consome na primeira leitura): fica guardado
+        # para a caixa selecionada. Antes, uma segunda sincronização seguida da mesma caixa (dois avisos do IDLE)
+        # lia 0, apagava o cache da Caixa de Entrada e baixava tudo de novo.
+        uv = im.response('UIDVALIDITY')[1]
+        self.uidvalidity = int(uv[-1]) if uv and uv[-1] else 0
         return im
 
     def _uid(self, *args):
@@ -695,22 +707,30 @@ class Sessao:
             p = self.banco.pasta(self.cid, nome)
             if not p:
                 continue
+            self._novos_todos = []
             try:
                 n = self._sincronizar_pasta(nome, p.get('especial') or '', avisar)
             except ErroCorreio as e:
                 diario.erro(f'sincronizar: {self.cid}: pasta pulada: {e}')
                 continue
             if p.get('especial') == 'inbox' and p.get('uidvalidity'):
+                # as regras: só nas que acabaram de chegar (na primeira sincronização da conta, nenhuma: as antigas
+                # ficam para o "Aplicar Agora"), lidas ou não
+                if self.regras and self._novos_todos:
+                    self._regras_nas_novas(nome, self._novos_todos)
+                    n = [i for i in n if (lambda m: m and m['pasta'] == nome and '\\Seen' not in m['flags'])(
+                        self.banco.msg(i))]
                 novos_inbox += n
             if avisar:
                 avisar(nome)
         return novos_inbox
 
     def _sincronizar_pasta(self, nome, especial, avisar=None):
-        im = self.selecionar(nome, so_leitura=True)
-        uv = im.response('UIDVALIDITY')[1]
-        uv = int(uv[-1]) if uv and uv[-1] else 0
-        self.banco.validade(self.cid, nome, uv)
+        self.selecionar(nome, so_leitura=True)
+        antes = (self.banco.pasta(self.cid, nome) or {}).get('uidvalidity')
+        conhecida = bool(antes) and antes == self.uidvalidity      # o cache desta caixa vale (não é recarga)
+        if self.uidvalidity:
+            self.banco.validade(self.cid, nome, self.uidvalidity)
         locais = self.banco.uids(self.cid, nome)
         d = self._uid('SEARCH', None, 'ALL')
         todos = sorted(int(x) for x in (d[0] or b'').split()) if d else []
@@ -750,6 +770,9 @@ class Sessao:
                     except Exception:
                         traceback.print_exc()
         self.banco.contar(self.cid, nome)
+        # as que chegaram de verdade (para as regras): na primeira vez da caixa, ou com UIDVALIDITY novo (que obriga
+        # a baixar tudo de novo), nenhuma conta como nova
+        self._novos_todos = [x[0] for x in ids_novos] if conhecida else []
         return [x[0] for x in ids_novos if '\\Seen' not in x[3]]
 
     # ---------- corpo e anexos
@@ -835,7 +858,7 @@ class Sessao:
                 f = (flags_set(m['flags']) | set(mais)) - set(menos)
                 self.banco.mudar_flags(m['id'], f)
 
-    def mover(self, ids, destino):
+    def mover(self, ids, destino, sincronizar_destino=True):
         """Move para a pasta destino (MOVE, ou COPY + \\Deleted + EXPUNGE)."""
         por_pasta = {}
         for i in ids:
@@ -856,7 +879,7 @@ class Sessao:
                     im.expunge()
             self.banco.apagar_uids(self.cid, pasta, [m['uid'] for m in ms])
             self.banco.contar(self.cid, pasta)
-        if por_pasta:
+        if por_pasta and sincronizar_destino:
             try:
                 self._sincronizar_pasta(destino, (self.banco.pasta(self.cid, destino) or {}).get('especial', ''))
             except ErroCorreio:
@@ -898,6 +921,180 @@ class Sessao:
 
     def spam(self, ids):
         self.mover(ids, self.pasta_para('junk', criar='Junk'))
+
+    # ---------- regras
+    def _regras_nas_novas(self, pasta, ids):
+        try:
+            lst = R.da_conta(self.regras() or [], self.cid)
+        except Exception:
+            diario.erro(f'regras: {self.cid}: não foi possível ler as regras', exc=True)
+            return None
+        if not lst:
+            return None
+        diario.info(f'regras: {self.cid}: {len(ids)} novas em {pasta}, {len(lst)} regras')
+        try:
+            r = self.aplicar_regras(lst, pasta, ids)
+        except ErroCorreio as e:
+            diario.erro(f'regras: {self.cid}: {e}')
+            return None
+        if r['casaram']:
+            diario.info(f"regras: {self.cid}: {r['casaram']} de {r['vistas']} novas ({r['movidas']} movidas, "
+                        f"{r['lixo']} para o Lixo, {r['marcadas']} marcadas)")
+        return r
+
+    def _texto(self, m):
+        """O corpo já baixado (para a condição "Corpo contém"), ou a prévia. Nada de rede."""
+        c = self.banco.corpo(m['id']) if m.get('tem_corpo') else None
+        if c:
+            t = c.get('texto') or ''
+            if not t.strip() and c.get('html'):
+                t = mime.html_para_texto(c['html'])
+            return t
+        return m.get('previa') or ''
+
+    def aplicar_regras(self, regras=None, pasta=None, ids=None, avisar=None, parar=None, lote=200):
+        """Aplica as regras (as dadas, ou as da conta) às mensagens `ids` (ou a todas as do cache da caixa `pasta`;
+        sem pasta, a Caixa de Entrada). Bandeiras em lote (UID STORE) e depois os destinos (UID MOVE, ou COPY +
+        \\Deleted + EXPUNGE). avisar(feitas, total) a cada lote; parar: threading.Event (o botão Parar).
+        Devolve dict(vistas, casaram, movidas, lixo, marcadas, erros, parado)."""
+        if regras is None:
+            regras = self.regras() if self.regras else []
+        regras = R.da_conta(regras, self.cid) if regras else []
+        pasta = pasta or self.banco.pasta_especial(self.cid, 'inbox') or 'INBOX'
+        if ids is None:
+            msgs = self.banco.listar('conta=? AND pasta=?', (self.cid, pasta), 1000000)
+        else:          # só as que ainda estão na caixa (outra regra, ou outro aparelho, pode tê-las tirado)
+            msgs = [m for m in (self.banco.msg(i) for i in ids) if m and m['conta'] == self.cid and m['pasta'] == pasta]
+        res = dict(vistas=len(msgs), casaram=0, movidas=0, lixo=0, marcadas=0, erros=[], parado=False)
+        if not regras or not msgs:
+            return res
+        pl = R.plano(regras, msgs, self._texto)
+        res['casaram'] = len(pl)
+        por_id = {m['id']: m for m in msgs}
+        # 1) marcadores: só o que falta em cada uma, agrupado pelo conjunto de bandeiras
+        grupos = {}
+        for i, a in pl.items():
+            falta = a['mais'] - flags_set(por_id[i]['flags'])
+            if falta:
+                if '\\Flagged' in falta:          # cor nova: tira os bits da cor antiga
+                    falta = falta | (a['mais'] & set(BITS))
+                grupos.setdefault(frozenset(falta), []).append(i)
+        # 2) destinos (o Lixo é o mesmo do Apagar; caixa que não existe mais: erro e fica)
+        destinos = {}
+        lixo = None
+        for i, a in pl.items():
+            d = a['destino']
+            if not d:
+                continue
+            if d[0] == 'lixo':
+                lixo = lixo or self.pasta_para('trash', criar='Trash')
+                alvo = lixo
+            else:
+                alvo = d[1]
+                if not self.banco.pasta(self.cid, alvo):
+                    msg = f'A caixa “{alvo}” não existe mais nesta conta.'
+                    if msg not in res['erros']:
+                        res['erros'].append(msg)
+                    continue
+            if alvo != por_id[i]['pasta']:
+                destinos.setdefault(alvo, []).append(i)
+        total = sum(len(v) for v in grupos.values()) + sum(len(v) for v in destinos.values())
+        feitas = 0
+        if avisar:
+            avisar(0, total)
+        for fl, lst in grupos.items():
+            for k in range(0, len(lst), lote):
+                if parar is not None and parar.is_set():
+                    res['parado'] = True
+                    return res
+                parte = lst[k:k + lote]
+                menos = (set(BITS) - fl) if '\\Flagged' in fl else ()
+                self.marcar(parte, mais=fl, menos=menos)
+                self.banco.commit()
+                res['marcadas'] += len(parte)
+                feitas += len(parte)
+                if avisar:
+                    avisar(feitas, total)
+        for alvo, lst in destinos.items():
+            for k in range(0, len(lst), lote):
+                if parar is not None and parar.is_set():
+                    res['parado'] = True
+                    return res
+                parte = lst[k:k + lote]
+                self.mover(parte, alvo, sincronizar_destino=k + lote >= len(lst))
+                res['lixo' if alvo == lixo else 'movidas'] += len(parte)
+                feitas += len(parte)
+                if avisar:
+                    avisar(feitas, total)
+        return res
+
+    # ---------- apagar todas as mensagens de uma caixa / esvaziar o Lixo
+    def contar_pasta(self, nome):
+        """Quantas mensagens a caixa tem no servidor (STATUS), sem as subpastas; e se ela é o Lixo da conta."""
+        im = self.abrir()
+        n = None
+        try:
+            typ, d = im.status(citar(nome), '(MESSAGES)')
+            m = re.search(rb'MESSAGES\s+(\d+)', (d or [b''])[0] or b'') if typ == 'OK' else None
+            n = int(m.group(1)) if m else None
+        except imaplib.IMAP4.error:
+            pass
+        if n is None:
+            n = (self.banco.pasta(self.cid, nome) or {}).get('total', 0)
+        p = self.banco.pasta(self.cid, nome) or {}
+        return dict(mensagens=n, lixo=p.get('especial') == 'trash', especial=p.get('especial') or '',
+                    subpastas=len(self.subpastas(nome)) - 1 if self.subpastas(nome) else 0)
+
+    def esvaziar_pasta(self, nome, avisar=None, parar=None, lote=500):
+        """Apagar Todas as Mensagens: TODAS as mensagens da caixa no servidor (não só as do cache) vão para o Lixo
+        da conta, em lotes de UIDs (UID SEARCH ALL e UID MOVE, ou COPY + \\Deleted + UID EXPUNGE), sem baixar
+        nada. Se a caixa É o Lixo, apaga de vez (\\Deleted + EXPUNGE): Esvaziar o Lixo. As subpastas não mudam.
+        Devolve dict(feitas, total, definitivo, parado)."""
+        p = self.banco.pasta(self.cid, nome)
+        if not p:
+            raise ErroCorreio(f'A caixa “{nome}” não existe nesta conta.')
+        definitivo = p.get('especial') == 'trash'
+        lixo = None if definitivo else self.pasta_para('trash', criar='Trash')
+        if not definitivo and lixo == nome:
+            definitivo = True
+        im = self.selecionar(nome)
+        d = self._uid('SEARCH', None, 'ALL')
+        uids = sorted(int(x) for x in (d[0] or b'').split()) if d else []
+        res = dict(feitas=0, total=len(uids), definitivo=definitivo, parado=False)
+        if avisar:
+            avisar(0, len(uids))
+        for k in range(0, len(uids), lote):
+            if parar is not None and parar.is_set():
+                res['parado'] = True
+                break
+            parte = uids[k:k + lote]
+            cj = conjunto(parte)
+            if definitivo:
+                self._uid('STORE', cj, '+FLAGS.SILENT', '(\\Deleted)')
+                if 'UIDPLUS' in self.caps:
+                    self._uid('EXPUNGE', cj)
+                else:
+                    im.expunge()
+            elif 'MOVE' in self.caps:
+                self._uid('MOVE', cj, citar(lixo))
+            else:
+                self._uid('COPY', cj, citar(lixo))
+                self._uid('STORE', cj, '+FLAGS.SILENT', '(\\Deleted)')
+                if 'UIDPLUS' in self.caps:
+                    self._uid('EXPUNGE', cj)
+                else:
+                    im.expunge()
+            self.banco.apagar_uids(self.cid, nome, parte)
+            res['feitas'] += len(parte)
+            if avisar:
+                avisar(res['feitas'], len(uids))
+        self.banco.contar(self.cid, nome)
+        if lixo and res['feitas']:
+            try:
+                self._sincronizar_pasta(lixo, 'trash')
+            except ErroCorreio:
+                pass
+        return res
 
     def anexar(self, pasta, bruto, flags='(\\Seen)'):
         """APPEND; devolve o UID novo (APPENDUID) ou None."""
@@ -1122,9 +1319,10 @@ class Trabalhador(threading.Thread):
     pedir(nome, *args, token=x) → retorno(conta, nome, args, resultado, erro, token) é chamado na linha do trabalhador
     (o app o liga a um sinal Qt, que entrega na linha da janela)."""
 
-    def __init__(self, conta, caminho_banco, retorno):
+    def __init__(self, conta, caminho_banco, retorno, regras=None):
         super().__init__(daemon=True, name=f'correio-{conta["id"]}')
         self.conta, self.caminho_banco, self.retorno = conta, caminho_banco, retorno
+        self.regras = regras         # função () → as regras (o Controle); None: sem regras (o das prévias)
         self.fila = queue.Queue()
         self.sessao = None
         self.ocupado = False
@@ -1147,6 +1345,7 @@ class Trabalhador(threading.Thread):
     def run(self):
         banco = Banco(self.caminho_banco)
         self.sessao = Sessao(self.conta, banco)
+        self.sessao.regras = self.regras
         while True:
             t = self.fila.get()
             if t is None or self.parando:

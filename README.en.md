@@ -18,6 +18,8 @@ Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the M
 - Search with suggestions (From:, Subject:), Smart Mailboxes, Categories and Remind Me
 - Outlook, Hotmail and Live with “Sign in with Microsoft”: you sign in in the browser (OAuth2 with PKCE) and the app never sees your password
 - Gmail with “Sign in with Google” when the computer has a Google OAuth client configured; without one, with an app password
+- Rules like Mail’s and Outlook’s: by sender, recipient, subject, body or attachment, they move incoming messages to a mailbox, mark them as read, flag them or send them to the Trash (while Mail is open); “Apply Now” on a mailbox and “Create Rule from This Message…”
+- Delete All Messages in a mailbox (they go to the Trash, in batches on the server, with progress) and Empty Trash, with a confirmation
 - Mailboxes as a tree in the sidebar, like Mail: subfolders inside their parent; New Mailbox, Rename and Delete Mailbox (messages go to the Trash)
 - Two-line previews even for messages not downloaded yet; a new account shows up right away, without a restart
 - Sign-in errors shown in red, and a log without passwords or tokens in ~/.local/state/pomar/correio.log
@@ -41,6 +43,7 @@ Part of **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, which brings the M
 | ⌘1…⌘5 | favourites |
 | ⇧⌘D | send |
 | ⌥⌘U | raw source |
+| ⌥⌘L | apply rules |
 
 ## Gmail: “Sign in with Google” or an app password
 

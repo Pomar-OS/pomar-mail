@@ -19,7 +19,7 @@ U=${1:-${DESKTOP_USER:-}}
 APPS=/usr/local/share/applications
 ICO=/usr/local/share/icons/hicolor/scalable/apps
 LIB=/usr/local/share/pomar/correio
-MODULOS="motor mime banco html_seguro chaveiro visual leitor compor ajustes oauth diario"
+MODULOS="motor mime banco html_seguro chaveiro visual leitor compor ajustes oauth diario regras editor_regras"
 
 padrao(){ local app=$1 m; shift
   [ -n "$U" ] || return 0

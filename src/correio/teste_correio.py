@@ -85,7 +85,7 @@ def caso(f):
 def main():
     from PyQt5.QtCore import QPoint, QPointF, Qt, QTimer
     from PyQt5.QtGui import QWheelEvent
-    from PyQt5.QtWidgets import QApplication, QMessageBox
+    from PyQt5.QtWidgets import QAbstractButton, QApplication, QMessageBox
     app = QApplication(sys.argv)
     spec = spec_from_file_location('correio', str(APP), loader=SourceFileLoader('correio', str(APP)))
     K = module_from_spec(spec)
@@ -1258,6 +1258,434 @@ def main():
             t = desk.read_text()
             assert 'x-scheme-handler/mailto' in t and 'Exec=macbook-correio %u' in t
         fechar(imap, smtp, ctl, j)
+
+    # ------------------------------------------------------------ regras e apagar todas as mensagens
+    def responder_modal(nome, clicar, ver=None, antes=None):
+        """Responde a um diálogo modal (pelo objectName) clicando no botão `clicar`; ver recebe o diálogo."""
+        def tentar():
+            d = QApplication.activeModalWidget()
+            if d is not None and d.objectName() == nome:
+                if ver is not None:
+                    ver.append(d)
+                if antes:
+                    antes(d)
+                b = next(b for b in d.findChildren(QAbstractButton) if b.text().replace('&', '') == clicar)
+                b.click()
+            else:
+                QTimer.singleShot(30, tentar)
+        QTimer.singleShot(30, tentar)
+
+    def servidor_assuntos(imap, caixa):
+        return [mime.ler(m['dados'])['assunto'] for m in imap.caixas[caixa].msgs if '\\Deleted' not in m['flags']]
+
+    @caso
+    def regras_condicoes_acoes_arquivo_e_gancho():
+        import regras as R
+        m = dict(id=1, conta='c', de_nome='Loja Exemplo', de_email='Ofertas@Loja.test', assunto='Promoção de Verão',
+                 para=[('Ana Lima', 'ana@exemplo.test')], cc=[('Bia', 'bia@exemplo.test')], anexo=1,
+                 previa='Corpo com cupom', flags='')
+        c = lambda campo, op='contem', valor='': dict(campo=campo, op=op, valor=valor)   # noqa: E731
+        assert R.casa_condicao(c('de', 'contem', 'loja.test'), m)
+        assert R.casa_condicao(c('de', 'e', 'ofertas@loja.test'), m)        # sem caixa
+        assert R.casa_condicao(c('de', 'e', 'loja exemplo'), m)             # o nome inteiro também
+        assert not R.casa_condicao(c('de', 'e', 'loja.test'), m)
+        assert R.casa_condicao(c('assunto', 'contem', 'promocao de verao'), m)   # sem acento
+        assert R.casa_condicao(c('assunto', 'nao_contem', 'boleto'), m)
+        assert R.casa_condicao(c('para', 'contem', 'bia@'), m)              # Cc conta como Para
+        assert R.casa_condicao(c('para', 'e', 'ana@exemplo.test'), m)
+        assert R.casa_condicao(dict(campo='anexo'), m) and not R.casa_condicao(dict(campo='anexo'), dict(m, anexo=0))
+        assert R.casa_condicao(c('corpo', 'contem', 'cupom'), m)            # sem corpo: a prévia
+        assert R.casa_condicao(c('corpo', 'contem', 'segredo'), m, lambda: 'o segredo está aqui')
+        r = dict(id='r1', condicoes=[c('de', 'contem', 'loja'), c('assunto', 'contem', 'boleto')], todas=True)
+        assert not R.casa(r, m) and R.casa(dict(r, todas=False), m)
+        assert not R.casa(dict(r, condicoes=[]), m)                       # sem condição: nunca (nada de "todas")
+        # plano: bandeiras somam, o primeiro destino vale, "parar" corta as de baixo, as desligadas não entram
+        lst = [dict(id='a', ativa=True, conta='', todas=True, condicoes=[c('de', 'contem', 'loja')],
+                    acoes=[dict(tipo='lida')], parar=False),
+               dict(id='b', ativa=True, conta='c', todas=True, condicoes=[c('assunto', 'contem', 'verão')],
+                    acoes=[dict(tipo='mover', pasta='Promo'), dict(tipo='sinalizar', cor=4)], parar=True),
+               dict(id='c', ativa=True, conta='', todas=True, condicoes=[c('de', 'contem', 'loja')],
+                    acoes=[dict(tipo='lixo')], parar=False),
+               dict(id='d', ativa=False, conta='', todas=True, condicoes=[c('de', 'contem', 'loja')],
+                    acoes=[dict(tipo='lixo')], parar=False),
+               dict(id='e', ativa=True, conta='outra', todas=True, condicoes=[c('de', 'contem', 'loja')],
+                    acoes=[dict(tipo='lixo')], parar=False)]
+        ativas = R.da_conta(lst, 'c')
+        assert [x['id'] for x in ativas] == ['a', 'b', 'c']
+        pl = R.plano(ativas, [m, dict(m, id=2, de_email='x@y.test', de_nome='X', assunto='Oi')], classificadores=[])
+        assert list(pl) == [1], pl
+        assert pl[1]['destino'] == ('pasta', 'Promo') and pl[1]['regras'] == ['a', 'b']
+        assert pl[1]['mais'] == {'\\Seen', '\\Flagged', '$MailFlagBit2'}, pl[1]
+        sem_parar = [dict(x, parar=False) for x in ativas]
+        assert R.plano(sem_parar, [m], classificadores=[])[1]['destino'] == ('pasta', 'Promo')   # o 1º destino
+        assert R.plano(ativas[2:], [m], classificadores=[])[1]['destino'] == ('lixo',)
+        # gancho da classificação inteligente (futura): roda antes das regras, mesmo formato de ações
+        g = R.plano([], [m], classificadores=[lambda msg, texto: [dict(tipo='mover', pasta='Propaganda')]
+                                              if 'cupom' in texto() else None])
+        assert g[1]['destino'] == ('pasta', 'Propaganda') and g[1]['regras'] == []
+        assert R.plano([], [m], classificadores=[lambda *a: 1 / 0]) == {}     # classificador com erro: ignorado
+        # validar
+        boa = dict(id='x', nome='X', conta='c', todas=True, condicoes=[c('de', 'contem', 'a')],
+                   acoes=[dict(tipo='mover', pasta='P')])
+        assert R.validar(boa) is None
+        assert 'conta' in R.validar(dict(boa, conta=''))
+        assert 'condição' in R.validar(dict(boa, condicoes=[]))
+        assert 'valor' in R.validar(dict(boa, condicoes=[c('de', 'contem', ' ')]))
+        assert 'ação' in R.validar(dict(boa, acoes=[]))
+        assert 'caixa' in R.validar(dict(boa, acoes=[dict(tipo='mover', pasta='')]))
+        assert 'só uma' in R.validar(dict(boa, acoes=[dict(tipo='mover', pasta='P'), dict(tipo='lixo')]))
+        assert R.validar(dict(boa, conta='', acoes=[dict(tipo='lixo'), dict(tipo='lida')])) is None
+        # a partir de uma mensagem: remetente e assunto sem "Re:"
+        n = R.de_mensagem(dict(m, assunto='RE: Fwd: Promoção de Verão'))
+        assert n['conta'] == 'c' and n['condicoes'][0] == c('de', 'contem', 'Ofertas@Loja.test')
+        assert n['condicoes'][1] == c('assunto', 'contem', 'Promoção de Verão') and n['acoes'][0]['tipo'] == 'mover'
+        # arquivo: ao lado da configuração, 0600, sem campos estranhos; lixo no arquivo não derruba
+        d = os.path.join(TMP, 'regras-arq')
+        os.makedirs(d)
+        arq = R.caminho(os.path.join(d, 'macbook-correio.json'))
+        assert arq == os.path.join(d, 'macbook-correio', 'regras.json')
+        assert R.ler(arq) == []
+        R.gravar(arq, [dict(boa, senha='nao-grava', acoes=[dict(tipo='sinalizar', cor='9')])])
+        assert oct(os.stat(arq).st_mode & 0o777) == '0o600'
+        lido = R.ler(arq)
+        assert 'senha' not in lido[0] and lido[0]['acoes'] == [dict(tipo='sinalizar', cor=6)], lido
+        with open(arq, 'w') as f:
+            f.write('{"regras": [1, {"condicoes": [{"campo": "xx"}], "acoes": [{"tipo": "formatar"}]}]}')
+        assert [x['condicoes'] for x in R.ler(arq)] == [[]]
+        with open(arq, 'w') as f:
+            f.write('{quebrado')
+        assert R.ler(arq) == []
+        assert 'Se De contém “a”: mover para “P”' in R.resumo(boa)
+
+    @caso
+    def regras_nas_novas_aplicar_agora_e_janela():
+        import regras as R
+        imap, smtp, ctl, j, conta = ambiente()
+        cid = conta['id']
+        try:
+            imap.caixas['Recibos'] = SF.Caixa('Recibos')
+            r = []
+            ctl.pedir(cid, 'listar_pastas', ao_fim=lambda x, e: r.append(e))
+            assert esperar(lambda: r and ctl.banco.pasta(cid, 'Recibos'), 8)
+            # a 1ª sincronização não aplicou nada (não há regras e as antigas não contam)
+            assert any('Liquidação' in a for a in servidor_assuntos(imap, 'INBOX'))
+            loja = dict(id='loja', nome='Loja', ativa=True, conta=cid, todas=True,
+                        condicoes=[dict(campo='de', op='contem', valor='loja.test')],
+                        acoes=[dict(tipo='mover', pasta='Recibos'), dict(tipo='lida')], parar=False)
+            urg = dict(id='urg', nome='Urgente', ativa=True, conta='', todas=False,
+                       condicoes=[dict(campo='assunto', op='contem', valor='urgente'),
+                                  dict(campo='corpo', op='contem', valor='prazo hoje')],
+                       acoes=[dict(tipo='sinalizar', cor=4)], parar=True)
+            lixo = dict(id='lixo', nome='Lixo', ativa=True, conta='', todas=True,
+                        condicoes=[dict(campo='assunto', op='contem', valor='urgente')],
+                        acoes=[dict(tipo='lixo')], parar=False)
+            ctl.gravar_regras([loja, urg, lixo])
+            assert R.ler(ctl.regras_arq)[0]['id'] == 'loja'
+            assert os.path.dirname(ctl.regras_arq).endswith(os.path.splitext(os.path.basename(ctl.cfg_arq))[0])
+            j.isActiveWindow = lambda: False
+            antes_n = len(notificacoes)
+            de_loja = mime.montar([('Loja Exemplo', 'recibo@loja.test')], 'ana@exemplo.test', 'Seu recibo 123',
+                                  'Obrigado pela compra.').as_bytes()
+            urgente = mime.montar([('Chefe', 'chefe@exemplo.test')], 'ana@exemplo.test', 'Revisão',
+                                  'O prazo hoje é às 18h.').as_bytes()
+            outra = mime.montar([('Rita', 'rita@exemplo.test')], 'ana@exemplo.test', 'Oi', 'Tudo bem?').as_bytes()
+            for b in (de_loja, urgente, outra):
+                imap.entregar('INBOX', b)
+            # chega pelo IDLE (ou a volta periódica): as regras agem sozinhas
+            assert esperar(lambda: 'Seu recibo 123' in servidor_assuntos(imap, 'Recibos'), 12), \
+                servidor_assuntos(imap, 'Recibos')
+            rec = next(m for m in imap.caixas['Recibos'].msgs if b'Seu recibo 123' in m['dados'])
+            assert '\\Seen' in rec['flags'], rec['flags']
+            assert 'Seu recibo 123' not in servidor_assuntos(imap, 'INBOX')
+            rev = lambda: next(m for m in imap.caixas['INBOX'].msgs if b'Revis' in m['dados'])   # noqa: E731
+            assert esperar(lambda: {'\\Flagged', '$MailFlagBit2'} <= rev()['flags'], 8), rev()['flags']
+            assert not any('Revisão' in a for a in servidor_assuntos(imap, 'Trash'))     # "parar" valeu
+            assert 'Oi' in servidor_assuntos(imap, 'INBOX')
+            esperar(lambda: len(notificacoes) > antes_n, 3)
+            avisadas = [x[1] for x in notificacoes[antes_n:]]
+            assert not any('Seu recibo' in a for a in avisadas), avisadas          # a movida não avisa
+            assert any('Oi' in a for a in avisadas), avisadas
+            assert esperar(lambda: any(m['assunto'] == 'Seu recibo 123' for m in ctl.banco.caixa(cid, 'Recibos')), 8)
+
+            # Aplicar Agora (pelo Controle, com andamento): a Liquidação antiga (ofertas@loja.test) vai também
+            andou, res = [], []
+            ctl.pedir_longo(cid, 'aplicar_regras', [loja], 'INBOX', None, ao_andar=lambda f, t: andou.append((f, t)),
+                            ao_fim=lambda x, e: res.append((x, e)))
+            assert esperar(lambda: res, 10) and res[0][1] is None, res
+            assert res[0][0]['casaram'] == 1 and res[0][0]['movidas'] == 1 and res[0][0]['marcadas'] == 1, res
+            assert andou and andou[-1][0] == andou[-1][1] == 2, andou
+            assert any('Liquidação' in a for a in servidor_assuntos(imap, 'Recibos'))
+            # caixa que não existe mais: erro claro, nada se move
+            sumida = dict(loja, acoes=[dict(tipo='mover', pasta='Sumida')], condicoes=[
+                dict(campo='de', op='contem', valor='@')])
+            res.clear()
+            ctl.pedir(cid, 'aplicar_regras', [sumida], 'INBOX', None, ao_fim=lambda x, e: res.append(x))
+            assert esperar(lambda: res, 8) and res[0]['movidas'] == 0 and 'não existe' in res[0]['erros'][0], res
+
+            # a janela Regras: lista na ordem, ligar/desligar, subir/descer, editar, apagar, Aplicar Agora
+            jr = K.ER.JanelaRegras(ctl, j)
+            jr.show()
+            assert jr.lista.count() == 3 and jr.lista.item(0).text().startswith('Loja')
+            assert '“Recibos”' in jr.lista.item(0).text() and 'Exemplo' in jr.lista.item(0).text()
+            jr.lista.item(2).setCheckState(Qt.Unchecked)
+            assert [x['ativa'] for x in R.ler(ctl.regras_arq)] == [True, True, False]
+            jr.lista.setCurrentRow(2)
+            jr.mover(-1)
+            assert [x['id'] for x in ctl.regras] == ['loja', 'lixo', 'urg'] and jr.lista.currentRow() == 1
+            jr.mover(1)
+            assert [x['id'] for x in ctl.regras] == ['loja', 'urg', 'lixo']
+            # editar: o editor mostra as caixas da conta; regra de todas as contas não pode mover
+            jr.lista.setCurrentRow(0)
+            orig_exec = K.ER.EditarRegra.exec_
+            vistos = []
+
+            def editar_exec(d):
+                vistos.append(d)
+                w = d._linhas(d.acoes)[0]
+                assert w.campos[1].currentData() == 'Recibos' and w.campos[1].findData('INBOX') >= 0
+                d.conta.setCurrentIndex(0)                       # Todas as contas
+                d.accept()
+                assert not d.erro.isHidden() and 'conta' in d.erro.text(), d.erro.text()
+                d.conta.setCurrentIndex(d.conta.findData(cid))
+                d._linhas(d.acoes)[0].campos[1].setCurrentIndex(d._linhas(d.acoes)[0].campos[1].findData('Notícias'))
+                d.nome.setText('Loja (editada)')
+                d.accept()
+                return d.result()
+            K.ER.EditarRegra.exec_ = editar_exec
+            try:
+                jr.editar(jr.atual())
+                # nova a partir de uma mensagem (clique direito na lista)
+                criadas = []
+                orig_abrir = j.abrir_regras
+                j.abrir_regras = lambda nova=None: criadas.append(nova)
+                j.escolher(('pasta', cid, 'INBOX'))
+                assert esperar(lambda: linha_com(j, 'Oi')[0] is not None, 5)
+                j.selecionar_linha(linha_com(j, 'Oi')[0])
+                j.criar_regra_da_mensagem()
+                j.abrir_regras = orig_abrir
+                assert criadas and criadas[0]['condicoes'][0]['valor'] == 'rita@exemplo.test', criadas
+                assert criadas[0]['conta'] == cid and criadas[0]['condicoes'][1]['valor'] == 'Oi'
+
+                def nova_exec(d):
+                    vistos.append(d)
+                    assert d.conta.currentData() == cid and d.nome.text() == 'Rita'
+                    d._linhas(d.acoes)[0].campos[1].setCurrentIndex(
+                        d._linhas(d.acoes)[0].campos[1].findData('Recibos'))
+                    d.accept()
+                    return d.result()
+                K.ER.EditarRegra.exec_ = nova_exec
+                jr.editar(None, base=criadas[0])
+            finally:
+                K.ER.EditarRegra.exec_ = orig_exec
+            assert [x['nome'] for x in ctl.regras] == ['Loja (editada)', 'Urgente', 'Lixo', 'Rita'], ctl.regras
+            assert ctl.regras[0]['acoes'][0] == dict(tipo='mover', pasta='Notícias')
+            # Aplicar Agora na janela: escolhe a caixa, andamento, resultado com os números
+            jr.lista.setCurrentRow(3)
+            orig_esc = K.ER.EscolherCaixa.exec_
+            K.ER.EscolherCaixa.exec_ = lambda d: (d.c.setCurrentIndex(d.c.findData((cid, 'INBOX'))), 1)[1]
+            vistos_r = []
+            responder_modal('resultado_regras', 'OK', vistos_r)
+            try:
+                jr.aplicar_agora()
+                assert esperar(lambda: vistos_r, 10)
+            finally:
+                K.ER.EscolherCaixa.exec_ = orig_esc
+            assert jr.ultimo_resultado[0]['movidas'] == 1, jr.ultimo_resultado
+            assert '1 de ' in jr.ultimo_resultado[1] and '1 movida' in jr.ultimo_resultado[1], jr.ultimo_resultado
+            assert esperar(lambda: 'Oi' in servidor_assuntos(imap, 'Recibos'), 5)
+            # apagar (com confirmação)
+            jr.lista.setCurrentRow(3)
+            responder_modal('confirmar_apagar_regra', 'Apagar')
+            jr.apagar()
+            assert [x['id'] for x in ctl.regras][-1] == 'lixo' and len(R.ler(ctl.regras_arq)) == 3
+            # Ajustes ▸ Regras
+            aj = K.A.Ajustes(ctl, j)
+            assert aj.abas.tabText(aj.abas.count() - 1) == 'Regras' and '3 regras, 2 ativas' in aj.regras_txt.text()
+            aj.reject()
+            jr.close()
+            # Mensagem ▸ Aplicar Regras nas selecionadas (as ativas, na ordem)
+            ctl.gravar_regras([])                                  # sem regras: chega e fica
+            imap.entregar('INBOX', mime.montar([('Loja', 'promo@loja.test')], 'ana@exemplo.test', 'Cupom novo',
+                                               'Desconto.').as_bytes())
+            ctl.sincronizar(cid, ['INBOX'])
+            assert esperar(lambda: linha_com(j, 'Cupom novo')[0] is not None, 10)
+            tb = ctl.trabalhadores[cid]
+            esperar(lambda: False, 0.5)
+            assert esperar(lambda: not tb.ocupado and tb.fila.empty(), 10)     # a sincronização terminou
+            assert 'Cupom novo' in servidor_assuntos(imap, 'INBOX')
+            ctl.gravar_regras([dict(loja, acoes=[dict(tipo='lixo')])])
+            j.selecionar_linha(linha_com(j, 'Cupom novo')[0])
+            estados = []
+            orig_est = j._estado
+            j._estado = lambda t: (estados.append(t), orig_est(t))
+            j.aplicar_regras_selecionadas()
+            assert esperar(lambda: 'Cupom novo' in servidor_assuntos(imap, 'Trash'), 8)
+            assert esperar(lambda: any('1 para o Lixo' in t for t in estados), 5), estados
+            j._estado = orig_est
+            # menus: clique direito na mensagem e na caixa
+            menus = []
+            orig_m = K.QMenu.exec_
+            K.QMenu.exec_ = lambda self, *a: menus.append([x.text() for x in self.actions()])
+            try:
+                j.selecionar_linha(0)
+                j._menu_lista(j.lista.visualItemRect(j.lista.item(0)).center())
+                for ch in (('pasta', cid, 'Notícias'), ('pasta', cid, 'Trash')):
+                    j._selecionar_lateral(ch)
+                    it = j.arvore.currentItem()
+                    j._menu_lateral(j.arvore.visualItemRect(it).center())
+            finally:
+                K.QMenu.exec_ = orig_m
+            assert 'Criar Regra a Partir desta Mensagem…' in menus[0] and 'Aplicar Regras' in menus[0], menus[0]
+            assert 'Apagar Todas as Mensagens…' in menus[1], menus[1]
+            assert 'Esvaziar o Lixo…' in menus[2] and 'Apagar Todas as Mensagens…' not in menus[2], menus[2]
+        finally:
+            fechar(imap, smtp, ctl, j)
+
+    @caso
+    def sincronizar_seguido_nao_recarrega_e_regras_so_nas_novas():
+        # dois avisos do IDLE seguidos (a mesma caixa já selecionada): antes, o UIDVALIDITY lido era 0, o cache da
+        # Caixa de Entrada era apagado e baixado de novo (e as regras veriam todas como novas)
+        imap, smtp, ctl, j, conta = ambiente()
+        cid = conta['id']
+        try:
+            tudo = dict(id='tudo', nome='Tudo', ativa=True, conta=cid, todas=True,
+                        condicoes=[dict(campo='de', op='contem', valor='@')], acoes=[dict(tipo='sinalizar', cor=5)])
+            ids0 = sorted(m['id'] for m in ctl.banco.caixa(cid, 'INBOX'))
+            tb = ctl.trabalhadores[cid]
+            for _ in range(3):
+                r = []
+                ctl.pedir(cid, 'sincronizar', ['INBOX'], ao_fim=lambda x, e: r.append(e))
+                assert esperar(lambda: r, 8) and r[0] is None, r
+            assert sorted(m['id'] for m in ctl.banco.caixa(cid, 'INBOX')) == ids0, 'o cache foi refeito'
+            ctl.gravar_regras([tudo])
+            for _ in range(2):
+                r = []
+                ctl.pedir(cid, 'sincronizar', ['INBOX'], ao_fim=lambda x, e: r.append(e))
+                assert esperar(lambda: r, 8)
+            assert not any('\\Flagged' in m['flags'] and '$MailFlagBit0' in m['flags']
+                           for m in imap.caixas['INBOX'].msgs), 'regra aplicada nas antigas'
+            # UIDVALIDITY novo: tudo é baixado de novo, mas nada conta como "novo" para as regras
+            imap.caixas['INBOX'].uidvalidity += 1
+            r = []
+            ctl.pedir(cid, 'sincronizar', ['INBOX'], ao_fim=lambda x, e: r.append(e))
+            assert esperar(lambda: r, 8)
+            assert not any('$MailFlagBit0' in m['flags'] for m in imap.caixas['INBOX'].msgs)
+            # e a que chega depois, sim
+            imap.entregar('INBOX', mime.montar([('Rita', 'rita@exemplo.test')], 'ana@exemplo.test', 'Nova de verdade',
+                                               'x').as_bytes())
+            r = []
+            ctl.pedir(cid, 'sincronizar', ['INBOX'], ao_fim=lambda x, e: r.append(e))
+            assert esperar(lambda: r, 8)
+            nova = lambda: next(m for m in imap.caixas['INBOX'].msgs if b'Nova de verdade' in m['dados'])  # noqa
+            assert esperar(lambda: '$MailFlagBit0' in nova()['flags'], 8), nova()['flags']
+            assert sum('$MailFlagBit0' in m['flags'] for m in imap.caixas['INBOX'].msgs) == 1
+            esperar(lambda: not tb.ocupado and tb.fila.empty(), 5)
+        finally:
+            fechar(imap, smtp, ctl, j)
+
+    @caso
+    def apagar_todas_as_mensagens_e_esvaziar_o_lixo():
+        imap = SF.ImapFalso(senha=SENHA)
+        amostras.popular(imap)
+        base = mime.montar([('Boletim', 'b@noticias.test')], 'ana@exemplo.test', 'Edição 0', 'texto').as_bytes()
+        for i in range(1200):            # mais que o cache (400 na 1ª vez): todas saem, pelo servidor
+            imap.entregar('Notícias', base.replace(b'Edi', f'N{i} Edi'.encode()), ['\\Seen'])
+        imap.caixas['Notícias/Sub'] = SF.Caixa('Notícias/Sub')
+        imap.entregar('Notícias/Sub', base)
+        imap.caixas['Vazia'] = SF.Caixa('Vazia')
+        imap.iniciar()
+        n[0] += 1
+        smtp = SF.SmtpFalso(senha=SENHA).iniciar()
+        d = os.path.join(TMP, f'amb{n[0]}')
+        os.makedirs(d)
+        ctl = K.Controle(banco=B.Banco(os.path.join(d, 'c.db')), cfg_arq=os.path.join(d, 'cfg.json'))
+        ctl.notificar = lambda *a, **k: None
+        cid = f'c{n[0]}'
+        conta = dict(id=cid, provedor='outra', descricao='Exemplo', nome='Ana', email='ana@exemplo.test',
+                     usuario='ana@exemplo.test', imap=['127.0.0.1', imap.porta, 'nenhuma'],
+                     smtp=['127.0.0.1', smtp.porta, 'nenhuma'], auth='senha', salvar_enviadas=True, assinatura='')
+        chaveiro.gravar(cid, 'imap', SENHA)
+        ctl.contas().append(conta)
+        j = K.Janela(ctl)
+        j.show()
+        ctl.iniciar()
+        try:
+            assert esperar(lambda: ctl.ultima.get(cid), 20)
+            assert len(ctl.banco.caixa(cid, 'Notícias', 5000)) < 1201
+            lixo0 = len(imap.caixas['Trash'].msgs)
+            log0 = len(imap.log)
+            # cancelar: nada muda
+            vistos = []
+            responder_modal('confirmar_apagar_todas', 'Cancelar', vistos)
+            j.apagar_todas(('pasta', cid, 'Notícias'))
+            assert esperar(lambda: vistos, 8)
+            txt = vistos[0].text() + ' ' + vistos[0].informativeText()
+            assert vistos[0].defaultButton().text() == 'Cancelar'                 # Enter não apaga
+            assert '“Notícias”' in txt and '1201 mensagens' in txt and 'Lixo' in txt and 'subpastas' in txt, txt
+            esperar(lambda: False, 0.4)
+            assert len(imap.caixas['Notícias'].msgs) == 1201 and len(imap.caixas['Trash'].msgs) == lixo0
+            # apagar todas: em lotes, com andamento, para o Lixo; a subpasta fica
+            andou = []
+            orig = K.ER.Andamento._andou
+            K.ER.Andamento._andou = lambda self, f, t: (andou.append((f, t)), orig(self, f, t))
+            vistos.clear()
+            responder_modal('confirmar_apagar_todas', 'Apagar Todas', vistos)
+            j.escolher(('pasta', cid, 'Notícias'))
+            j.apagar_todas()
+            try:
+                assert esperar(lambda: not imap.caixas['Notícias'].msgs, 20), len(imap.caixas['Notícias'].msgs)
+                assert esperar(lambda: 'Para o Lixo: 1201 mensagens' in j.rodape.text(), 10), j.rodape.text()
+            finally:
+                K.ER.Andamento._andou = orig
+            assert len(imap.caixas['Trash'].msgs) == lixo0 + 1201 and len(imap.caixas['Notícias/Sub'].msgs) == 1
+            assert [f for f, _ in andou] == [0, 500, 1000, 1201] and all(t == 1201 for _, t in andou), andou
+            moves = [x for x in imap.log[log0:] if x.startswith('UID MOVE')]
+            assert [x.split()[2] for x in moves] == ['1:500', '501:1000', '1001:1201'], moves   # por UID, sem baixar
+            assert ctl.banco.caixa(cid, 'Notícias') == [] and j.lista.count() == 0
+            # caixa vazia: só avisa
+            vistos.clear()
+            responder_modal('caixa_vazia', 'OK', vistos)
+            j.apagar_todas(('pasta', cid, 'Vazia'))
+            assert esperar(lambda: vistos, 8)
+            # Esvaziar o Lixo: confirmação mais forte (o botão só liga com a caixa marcada) e de vez
+            vistos.clear()
+
+            def marcar(dlg):
+                b = next(b for b in dlg.buttons() if b.text() == 'Esvaziar o Lixo')
+                vistos.append(b.isEnabled())
+                dlg.checkBox().setChecked(True)
+                vistos.append(b.isEnabled())
+            ver = []
+            responder_modal('confirmar_esvaziar_lixo', 'Esvaziar o Lixo', ver, antes=marcar)
+            j.apagar_todas(('pasta', cid, 'Trash'))
+            assert esperar(lambda: not imap.caixas['Trash'].msgs, 20), len(imap.caixas['Trash'].msgs)
+            assert vistos == [False, True], vistos
+            txt = ver[0].text() + ' ' + ver[0].informativeText()
+            assert 'definitivamente' in txt and 'não pode ser desfeita' in txt and f'{lixo0 + 1201} mensagens' in txt, txt
+            assert esperar(lambda: 'Lixo esvaziado' in j.rodape.text(), 5), j.rodape.text()
+            # Parar antes do primeiro lote: nada sai
+            import threading as TH
+            ev = TH.Event()
+            ev.set()
+            r = []
+            imap.entregar('Vazia', base)
+            ctl.pedir(cid, 'esvaziar_pasta', 'Vazia', parar=ev, ao_fim=lambda x, e: r.append((x, e)))
+            assert esperar(lambda: r, 8) and r[0][0]['parado'] and len(imap.caixas['Vazia'].msgs) == 1, r
+        finally:
+            ctl.parar()
+            j.close()
+            imap.parar()
+            smtp.parar()
+        # servidor sem MOVE: COPY + \Deleted + UID EXPUNGE
+        imap, smtp, ctl, j, conta = ambiente(move=False)
+        try:
+            ntot = len(imap.caixas['INBOX'].msgs)
+            r = []
+            ctl.pedir(conta['id'], 'esvaziar_pasta', 'INBOX', ao_fim=lambda x, e: r.append((x, e)))
+            assert esperar(lambda: r, 10) and r[0][1] is None and r[0][0]['feitas'] == ntot, r
+            assert not imap.caixas['INBOX'].msgs and len(imap.caixas['Trash'].msgs) >= ntot
+        finally:
+            fechar(imap, smtp, ctl, j)
 
     @caso
     def tema_escuro_e_capturas():

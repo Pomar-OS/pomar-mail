@@ -50,8 +50,8 @@ from PyQt5.QtCore import (QEvent, QFileSystemWatcher, QMetaType, QObject, QPoint
 from PyQt5.QtGui import (QColor, QDesktopServices, QFont, QFontMetrics, QIcon, QKeySequence, QPainter,  # noqa: E402
                          QPainterPath, QPen)
 from PyQt5.QtNetwork import QLocalServer, QLocalSocket   # noqa: E402
-from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QFrame, QHBoxLayout, QInputDialog,  # noqa
-                             QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
+from PyQt5.QtWidgets import (QAbstractItemView, QAction, QApplication, QCheckBox, QFrame, QHBoxLayout,  # noqa
+                             QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                              QPushButton, QSplitter, QStyle, QStyledItemDelegate, QTextBrowser, QToolButton,
                              QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QActionGroup)
 
@@ -64,9 +64,11 @@ from PyQt5.QtCore import pyqtSlot   # noqa: E402
 import ajustes as A        # noqa: E402
 import chaveiro            # noqa: E402
 import compor as C         # noqa: E402
+import editor_regras as ER  # noqa: E402
 import mime                # noqa: E402
 import motor               # noqa: E402
 import oauth               # noqa: E402
+import regras as R         # noqa: E402
 from banco import Banco, dir_dados, flags_set   # noqa: E402
 from leitor import Fundo, Leitor, data_lista, trocar_conteudo    # noqa: E402
 from visual import (AZUL, APARENCIA, CATEGORIAS, CFG_DIR, Botao, cores, css, fonte, glifo, paleta,  # noqa: E402
@@ -104,11 +106,17 @@ class Controle(QObject):
     mudou = pyqtSignal(str)                 # conta (ou '') — a lista precisa ser refeita
     estado = pyqtSignal(str)
     progresso = pyqtSignal(str)             # da linha do trabalhador: chegaram caixas/mensagens (sincronização longa)
+    andamento = pyqtSignal(int, int, int)   # da linha do trabalhador: pedido, feitas, total (operações longas)
 
     def __init__(self, banco=None, cfg_arq=None, rede=True):
         super().__init__()
         self.cfg_arq = cfg_arq or CONFIG
         self.cfg = self._ler_cfg()
+        # regras (regras.py): ~/.config/macbook-correio/regras.json; a lista é sempre trocada inteira (os
+        # trabalhadores leem a que estiver valendo, sem trava)
+        self.regras_arq = R.caminho(self.cfg_arq)
+        self.regras = R.ler(self.regras_arq)
+        self.andares = {}
         oauth.instalar()                    # tokens OAuth2 (Microsoft, Google) para o motor, renovados sozinhos
         self.banco = banco or Banco()
         self.rede = rede
@@ -120,6 +128,7 @@ class Controle(QObject):
         self.ultima = {}
         self.retorno.connect(self._chegou)
         self.progresso.connect(self._progresso)
+        self.andamento.connect(lambda tk, f, t: (self.andares.get(tk) or (lambda *_: None))(f, t))
         self._progresso_t = {}
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.sincronizar_tudo)
@@ -151,6 +160,13 @@ class Controle(QObject):
 
     def contas(self):
         return self.cfg.setdefault('contas', [])
+
+    def gravar_regras(self, lst):
+        self.regras = [dict(r) for r in lst]
+        try:
+            R.gravar(self.regras_arq, self.regras)
+        except OSError as e:
+            self.aviso(f'Não foi possível gravar as regras ({type(e).__name__}).')
 
     def conta(self, cid):
         return next((c for c in self.contas() if c['id'] == cid), None)
@@ -212,7 +228,7 @@ class Controle(QObject):
     def iniciar_conta(self, conta):
         if conta['id'] in self.trabalhadores:
             return
-        t = motor.Trabalhador(conta, self.banco.caminho, self.retorno.emit)
+        t = motor.Trabalhador(conta, self.banco.caminho, self.retorno.emit, regras=lambda: self.regras)
         t.start()
         self.trabalhadores[conta['id']] = t
         if self.rede and self.cfg.get('intervalo', 0) == 0:
@@ -279,6 +295,26 @@ class Controle(QObject):
         t.pedir(nome, *args, token=self.n, **kw)
         return self.n
 
+    def pedir_longo(self, cid, nome, *args, ao_andar=None, ao_fim=None, parar=None):
+        """Pedido com andamento: ao_andar(feitas, total) volta na linha da janela; parar: threading.Event."""
+        tk = self.n + 1
+
+        def andou(feitas, total, tk=tk):
+            if getattr(self, '_parado', False):
+                raise motor.Interrompido()
+            try:
+                self.andamento.emit(tk, feitas, total)
+            except RuntimeError:
+                raise motor.Interrompido()
+        if ao_andar:
+            self.andares[tk] = ao_andar
+
+        def fim(res, erro, tk=tk):
+            self.andares.pop(tk, None)
+            if ao_fim:
+                ao_fim(res, erro)
+        return self.pedir(cid, nome, *args, ao_fim=fim, avisar=andou, parar=parar)
+
     def _chegou(self, cid, nome, args, res, erro, token):
         f = self.pendentes.pop(token, None)
         if nome == 'sincronizar':
@@ -293,7 +329,7 @@ class Controle(QObject):
             som.tocar('message-sent-email')            # o "swoosh" do Mail
         if nome in ('sincronizar', 'marcar', 'mover', 'apagar', 'apagar_de_vez', 'arquivar', 'spam',
                     'salvar_rascunho', 'enviar', 'baixar_corpo', 'sincronizar_pastas', 'criar_pasta',
-                    'apagar_pasta', 'renomear_pasta'):
+                    'apagar_pasta', 'renomear_pasta', 'aplicar_regras', 'esvaziar_pasta'):
             self.mudou.emit(cid)
             self.atualizar_dock()
         if erro and nome not in ('sincronizar',) and not f:
@@ -1119,6 +1155,7 @@ class Janela(QMainWindow):
         acao(m, f'Sobre {"o " + app if app != "Mail" else "o Mail"}', None, self.sobre)
         m.addSeparator()
         acao(m, 'Ajustes…', 'Ctrl+,', self.abrir_ajustes)
+        acao(m, 'Regras…', None, self.abrir_regras)
         acao(m, 'Adicionar Conta…', None, lambda: self.ctl.adicionar_conta(self))
         m.addSeparator()
         acao(m, f'Sair {"do " + app}', 'Ctrl+Q', self.sair)
@@ -1153,6 +1190,7 @@ class Janela(QMainWindow):
         self.a_apagar_caixa = acao(m, 'Apagar Caixa de Correio…', None, lambda: self.apagar_caixa())
         m.aboutToShow.connect(self._caixa_menu)
         m.addSeparator()
+        self.a_apagar_todas = acao(m, 'Apagar Todas as Mensagens…', None, lambda: self.apagar_todas())
         acao(m, 'Apagar Itens Apagados', None, self.esvaziar_lixo)
         acao(m, 'Apagar Lixo Eletrônico', 'Ctrl+Alt+J', self.esvaziar_spam)
         m.addSeparator()
@@ -1181,6 +1219,9 @@ class Janela(QMainWindow):
         m.addSeparator()
         acao(m, 'Adicionar Remetente aos VIPs', None, self.alternar_vip)
         acao(m, 'Apagar', None, self.apagar)
+        m.addSeparator()
+        acao(m, 'Aplicar Regras', 'Ctrl+Alt+L', self.aplicar_regras_selecionadas)
+        acao(m, 'Criar Regra a Partir desta Mensagem…', None, self.criar_regra_da_mensagem)
         m = b.addMenu('Janela')
         acao(m, 'Visualizador de Mensagens', 'Ctrl+0', lambda: (self.show(), self.raise_(), self.activateWindow()))
         self._marcar_vistas()
@@ -1399,11 +1440,11 @@ class Janela(QMainWindow):
         if ch[0] == 'pasta':
             m.addAction('Obter Mensagens', lambda: self.ctl.sincronizar(ch[1], [ch[2]]))
             e = (self.ctl.banco.pasta(ch[1], ch[2]) or {}).get('especial')
-            if e == 'trash':
-                m.addAction('Apagar Itens Apagados', self.esvaziar_lixo)
             if e == 'junk':
                 m.addAction('Apagar Lixo Eletrônico', self.esvaziar_spam)
             m.addAction('Marcar Todas como Lidas', lambda: self.marcar_todas_lidas(ch))
+            m.addAction('Esvaziar o Lixo…' if e == 'trash' else 'Apagar Todas as Mensagens…',
+                        lambda: self.apagar_todas(ch))
             m.addSeparator()
             m.addAction('Nova Caixa de Correio…', lambda: self.nova_caixa(ch[1], ch[2]))
             a_r = m.addAction('Renomear Caixa de Correio…', lambda: self.renomear_caixa(ch))
@@ -1857,6 +1898,9 @@ class Janela(QMainWindow):
         self._encher_mover(mv)
         m.addAction('Mover para Lixo Eletrônico', self.spam)
         m.addSeparator()
+        m.addAction('Aplicar Regras', self.aplicar_regras_selecionadas)
+        m.addAction('Criar Regra a Partir desta Mensagem…', self.criar_regra_da_mensagem)
+        m.addSeparator()
         if g:
             vip = self.ctl.e_vip(g[0]['msg']['de_email'])
             m.addAction('Remover dos VIPs' if vip else 'Adicionar aos VIPs', self.alternar_vip)
@@ -1972,6 +2016,10 @@ class Janela(QMainWindow):
         ok = self._caixa_comum()
         self.a_renomear_caixa.setEnabled(ok)
         self.a_apagar_caixa.setEnabled(ok)
+        ch = tuple(self.caixa or ())
+        e = (self.ctl.banco.pasta(ch[1], ch[2]) or {}).get('especial') if len(ch) == 3 and ch[0] == 'pasta' else None
+        self.a_apagar_todas.setEnabled(len(ch) == 3 and ch[0] == 'pasta')
+        self.a_apagar_todas.setText('Esvaziar o Lixo…' if e == 'trash' else 'Apagar Todas as Mensagens…')
 
     def _rotulo_caixa(self, cid, nome):
         p = self.ctl.banco.pasta(cid, nome) or {}
@@ -2053,6 +2101,111 @@ class Janela(QMainWindow):
             self.encher_lateral()
             self.recarregar()
         self.ctl.pedir(ch[1], 'apagar_pasta', ch[2], ao_fim=pronto)
+
+    # ---------- apagar todas as mensagens de uma caixa / esvaziar o Lixo
+    def apagar_todas(self, ch=None):
+        """Apagar Todas as Mensagens…: conta no servidor e pede confirmação; todas vão para o Lixo da conta. No
+        próprio Lixo vira Esvaziar o Lixo… (de vez, com confirmação mais forte)."""
+        ch = tuple(ch or self.caixa or ())
+        if len(ch) != 3 or ch[0] != 'pasta':
+            return
+        self.ctl.pedir(ch[1], 'contar_pasta', ch[2], ao_fim=lambda r, e: self._confirmar_apagar_todas(ch, r, e))
+
+    def _confirmar_apagar_todas(self, ch, r, erro):
+        if erro:
+            return QMessageBox.warning(self, 'Apagar Todas as Mensagens', erro)
+        n, lixo = r['mensagens'], r['lixo']
+        nome = self._rotulo_caixa(ch[1], ch[2])
+        conta = (self.ctl.conta(ch[1]) or {}).get('descricao') or ''
+        txt_n = '1 mensagem' if n == 1 else f'{n} mensagens'
+        if not n:
+            b = QMessageBox(QMessageBox.Information, 'Esvaziar o Lixo' if lixo else 'Apagar Todas as Mensagens',
+                            f'A caixa “{nome}” ({conta}) já está vazia.', parent=self)
+            b.setObjectName('caixa_vazia')
+            b.exec_()
+            return
+        confirma = None
+        if lixo:
+            b = QMessageBox(QMessageBox.Critical, 'Esvaziar o Lixo',
+                            f'Tem certeza de que deseja apagar definitivamente as {txt_n} do Lixo de “{conta}”?'
+                            if n != 1 else f'Tem certeza de que deseja apagar definitivamente a mensagem do Lixo de '
+                            f'“{conta}”?', parent=self)
+            b.setInformativeText('Esta ação não pode ser desfeita: as mensagens são apagadas do servidor para sempre.')
+            confirma = QCheckBox('Entendo que as mensagens não poderão ser recuperadas')
+            b.setCheckBox(confirma)
+            b.setObjectName('confirmar_esvaziar_lixo')
+            botao = b.addButton('Esvaziar o Lixo', QMessageBox.DestructiveRole)
+        else:
+            b = QMessageBox(QMessageBox.Warning, 'Apagar Todas as Mensagens',
+                            f'Tem certeza de que deseja apagar todas as mensagens de “{nome}”?', parent=self)
+            info = f'As {txt_n} da caixa ({conta}) vão para o Lixo da conta.' if n != 1 else \
+                f'A mensagem da caixa ({conta}) vai para o Lixo da conta.'
+            if r.get('subpastas'):
+                info += ' As subpastas não mudam.'
+            if r.get('especial') == 'all':
+                info += ' Atenção: “Todos os E-mails” tem todas as mensagens da conta, inclusive as da Caixa de Entrada.'
+            b.setInformativeText(info)
+            b.setObjectName('confirmar_apagar_todas')
+            botao = b.addButton('Apagar Todas', QMessageBox.DestructiveRole)
+        cancelar = b.addButton('Cancelar', QMessageBox.RejectRole)
+        b.setDefaultButton(cancelar)          # Enter não apaga nada
+        b.setEscapeButton(cancelar)
+        if confirma is not None:
+            botao.setEnabled(False)
+            confirma.toggled.connect(botao.setEnabled)
+        b.exec_()
+        if b.clickedButton() is not botao:
+            return
+
+        def fim(res, erros):
+            self.encher_lateral()
+            self.recarregar()
+            if erros:
+                QMessageBox.warning(self, 'Apagar Todas as Mensagens', '\n'.join(erros))
+            feitas = sum(x['feitas'] for x in res)
+            parado = any(x['parado'] for x in res)
+            self._estado(('Lixo esvaziado: ' if lixo else 'Para o Lixo: ') + (
+                '1 mensagem' if feitas == 1 else f'{feitas} mensagens') + (' (parado antes do fim)' if parado else ''))
+        self.leitor.vazio()
+        self._andamento = ER.Andamento(self, self.ctl, 'Esvaziar o Lixo' if lixo else 'Apagar Todas as Mensagens',
+                                       'Apagando as mensagens…' if lixo else 'Movendo as mensagens para o Lixo…',
+                                       [(ch[1], 'esvaziar_pasta', (ch[2],))], fim)
+
+    # ---------- regras
+    def abrir_regras(self, nova=None):
+        d = ER.JanelaRegras(self.ctl, self, nova=nova)
+        self._regras = d
+        d.exec_()
+        self._regras = None
+
+    def criar_regra_da_mensagem(self):
+        m = self._mensagem_atual()
+        if not m:
+            g = self.selecionados()
+            m = g[0]['msg'] if g else None
+        if m:
+            self.abrir_regras(nova=R.de_mensagem(m))
+
+    def aplicar_regras_selecionadas(self):
+        """Mensagem ▸ Aplicar Regras (⌥⌘L): todas as regras ativas, na ordem, nas mensagens selecionadas."""
+        ids = self.ids_selecionados()
+        if not ids or not self.ctl.regras:
+            if not self.ctl.regras:
+                self._estado('Nenhuma regra. Correio ▸ Regras…')
+            return
+        por = {}
+        for i in ids:
+            m = self.ctl.banco.msg(i)
+            if m:
+                por.setdefault((m['conta'], m['pasta']), []).append(i)
+
+        def fim(res, erros):
+            txt, soma = ER.texto_resultado(res, erros)
+            self._estado(txt.replace('\n', ' '))
+            self.recarregar()
+        self._andamento = ER.Andamento(self, self.ctl, 'Aplicar Regras', 'Aplicando as regras…',
+                                       [(cid, 'aplicar_regras', (None, pasta, lst)) for (cid, pasta), lst in
+                                        por.items()], fim)
 
     def nova_inteligente(self, ident=None):
         lst = self.ctl.cfg.setdefault('inteligentes', [])

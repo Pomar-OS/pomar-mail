@@ -57,6 +57,23 @@ Binário: `macbook-correio` (`macbook-correio mailto:...` abre uma Nova Mensagem
   intervalo de Ajustes ▸ Geral). Notificação pelo org.freedesktop.Notifications (Caixa de Entrada, VIPs, todas ou
   nenhuma) só com o app aberto e em segundo plano, como no Mail; clicar abre a mensagem. Número de não lidas na
   Dock pelo LauncherEntry do Unity, que o plank mostra.
+- **Regras** (Correio ▸ Regras…, Ajustes ▸ Regras, clique direito na mensagem ▸ Criar Regra a Partir desta
+  Mensagem…; `regras.py` e `editor_regras.py`): condições De, Para (e Cc), Assunto, Corpo (o texto já baixado, ou a
+  prévia) e Tem anexo, com contém / não contém / é, sem acento e sem caixa; todas ou qualquer uma; numa conta ou em
+  todas. Ações: mover para uma caixa (exige a conta), marcar como lida, sinalizar (cor) e mover para o Lixo (o mesmo
+  do Apagar). Rodam de cima para baixo (arrastar ou ▲ ▼), ligam e desligam, e "Parar de avaliar outras regras".
+  Agem nas mensagens que chegam à Caixa de Entrada (lidas ou não) a cada sincronização (IDLE, intervalo, Obter
+  Mensagens), no trabalhador da conta, antes da notificação (a que saiu da Caixa de Entrada não avisa); a primeira
+  sincronização de uma conta não as aplica nas antigas. "Aplicar Agora…" roda uma regra nas mensagens já baixadas
+  de uma caixa, e Mensagem ▸ Aplicar Regras (⌥⌘L), todas nas selecionadas; ambas com andamento, Parar e o número do
+  que foi feito. Em lote no servidor (UID STORE; UID MOVE, ou COPY + \Deleted + UID EXPUNGE). Arquivo
+  `~/.config/macbook-correio/regras.json` (0600, sem segredos). Só com o app aberto: não há serviço em segundo plano.
+  Gancho da classificação inteligente (spam, propaganda, newsletters; a fazer): `regras.CLASSIFICADORES`.
+- **Apagar Todas as Mensagens…** (clique direito na caixa e menu Caixa de Correio): conta no servidor (STATUS), pede
+  confirmação e manda TODAS para o Lixo da conta (não só as do cache), em lotes de 500 UIDs (UID SEARCH ALL + UID
+  MOVE), sem baixar nada, com andamento e Parar; as subpastas não mudam. No Lixo vira **Esvaziar o Lixo…**: apaga de
+  vez (\Deleted + UID EXPUNGE), e o botão só liga depois de marcar "Entendo que as mensagens não poderão ser
+  recuperadas".
 - **Mais**: Caixas Inteligentes (De, Para, Assunto, Conteúdo, não lida, sinalizada, com anexo, últimos N dias,
   categoria; todas ou qualquer uma), Nova Caixa de Correio…, Apagar Itens Apagados, Apagar Lixo Eletrônico,
   Marcar Todas como Lidas, VIPs, Fonte Original (⌥⌘U), Salvar Como… (.eml), Salvar Anexos…, Imprimir (⌘P),
@@ -163,7 +180,8 @@ certificado próprio gerado pelo openssl na hora (e que sem a CA o certificado �
 
 - Sem Exchange (EWS). OAuth2 só para Microsoft (contas pessoais) e Google, e só com os client IDs no oauth.json.
 - Enviar Depois e Lembrar-me só disparam com o app aberto (o Mail também precisa dele, ou do iCloud).
-- Sem Desfazer (⌘Z) para Apagar/Mover; sem regras de filtro; sem S/MIME/PGP.
+- Sem Desfazer (⌘Z) para Apagar/Mover; sem S/MIME/PGP. Regras só com o app aberto e no cliente (não são as do
+  servidor do Gmail/Outlook).
 - O HTML é o do QTextDocument: tabelas, cores, fontes e imagens, mas CSS limitado (sem float, flex, max-width);
   newsletters ficam legíveis, não idênticas a um navegador. Ver DECISOES (medição contra o QtWebEngine).
 - Olhada Rápida própria (imagens e texto); os Arquivos não têm uma linha de comando para a dele.

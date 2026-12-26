@@ -18,6 +18,8 @@ Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jei
 - Busca com sugestões (De:, Assunto:), Caixas Inteligentes, Categorias e Lembrar-me
 - Outlook, Hotmail e Live com “Entrar com a Microsoft”: a entrada é no navegador (OAuth2 com PKCE) e o Correio nunca vê a sua senha
 - Gmail com “Entrar com o Google” quando o computador tem um cliente OAuth do Google configurado; sem ele, por senha de app
+- Regras como as do Mail e do Outlook: pelo remetente, destinatário, assunto, corpo ou anexo, movem para uma caixa, marcam como lidas, sinalizam ou mandam para o Lixo as mensagens que chegam (com o Correio aberto); “Aplicar Agora” numa caixa e “Criar Regra a Partir desta Mensagem…”
+- Apagar Todas as Mensagens de uma caixa (vão para o Lixo, em lotes no servidor, com andamento) e Esvaziar o Lixo, com confirmação
 - Caixas em árvore na barra lateral, como no Mail: subpastas dentro da mãe; Nova Caixa, Renomear e Apagar Caixa de Correio (as mensagens vão para o Lixo)
 - Prévias de duas linhas também nas mensagens que ainda não foram baixadas; conta nova aparece na hora, sem reiniciar
 - Erros de entrada visíveis, em vermelho, e um diário sem senhas nem tokens em ~/.local/state/pomar/correio.log
@@ -41,6 +43,7 @@ Faz parte do **[Pomar OS](https://github.com/Pomar-OS/pomar-os)**, que dá o jei
 | ⌘1…⌘5 | favoritos |
 | ⇧⌘D | enviar |
 | ⌥⌘U | fonte original |
+| ⌥⌘L | aplicar regras |
 
 ## Gmail: “Entrar com o Google” ou senha de app
 
